@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script>
+try { document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("color-scheme") ?? "light dark"; } catch (e) {}
+const _t = new URLSearchParams(location.search).get("theme"); if (_t === "light" || _t === "dark") document.querySelector('meta[name="color-scheme"]').content = _t;
+</script>
+<title>Market data monitor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&display=swap">
+<style>/*__CSS__*/</style>
+</head>
+<body>
+<div class="frame">
+  <header class="rail">
+    <div class="brand">
+      <h1>Market data</h1>
+      <p id="asof-short"></p>
+    </div>
+    <nav class="nav" aria-label="Sections"><ol id="nav"></ol></nav>
+    <div class="rail-foot">
+      <button type="button" class="theme-btn" id="theme-btn">
+        <span class="when-light">Switch to dark theme</span><span class="when-dark">Switch to light theme</span>
+      </button>
+      <p>Read from data/raw. Built <span id="built"></span>.</p>
+    </div>
+  </header>
+  <main id="main"></main>
+</div>
+<script>/*__PLOTLY__*/</script>
+<script>const DATA = "__DATA__";</script>
+<script>/*__APP__*/</script>
+</body>
+</html>

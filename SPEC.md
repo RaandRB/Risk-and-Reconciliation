@@ -1,0 +1,437 @@
+# Risk and Reconciliation
+
+## Project overview
+
+**What:** Multi-asset book with full revaluation under rate and vol models → NAV decomposition/reconciliation, risk metrics.
+
+**Pipeline:** Market data → Curves & vol surfaces → Pricing → Scenarios → Revaluation → Risk & P&L explain → Dashboard
+
+**v1 goals**
+
+- Book: ~10 positions: equities, bonds, IRS, vanilla options, barrier option, basket options, variance swap, volatility swap, plus cash accounts per currency (see B1). No FX forwards in v1: FX exposure is left unhedged and shows up as FX P&L.
+- Each vol model prices something only it can price correctly: BS → European vanillas, SLV → barrier, Bergomi → volatility swap (vol-of-vol dependent), multivariate → basket.
+- Data: all market data is synthetic: 5 years, generated once with a fixed seed from reasonable, jittered parameters, with no scripted events (extremes arise from the dynamics). Stored as raw parquet written by a data ingester from mock vendor sources, as if it were real data. See B2.
+- Currencies: EUR, USD, SEK
+- Models: bootstrapped OIS/swap curve, Black Scholes, SLV, Bergomi (2-factor), multivariate (correlated) model.
+- Full revaluation under 250 historical scenarios
+- Risk: VaR, ES, sensitivities (DV01, delta, gamma, vega), contribution to volatility/ES/VaR per instrument and instrument type
+- NAV reconciliation: Shapely like decomposition exposing contributions from FX, price movements, carry, coupons, other things?
+- Output: static dashboard: NAV, risk, P&L explain
+
+**Done =** dashboard + 2-page write-up. Deadline: 3 weeks from start.
+
+**Ideas parking:** → IDEAS.md
+
+---
+
+# SPEC.md
+
+## 0. Conventions
+
+| Item                      | Decision        |
+| ------------------------- | --------------- |
+| Base currency             | SEK             |
+| Valuation time / snapshot | 15:00 GMT+1    |
+| Calendar(s)               | Swedish         |
+| Day count per instrument  | 1/252 (v1)      |
+| Rates unit                | decimal / bp    |
+| Sign: position            | +long / −short |
+| Sign: P&L                 | positive = gain |
+
+> Status: **scaffolding**. Open decisions are listed as `- [ ]` under each section. Tick or replace them with decisions as they are made.
+
+---
+
+# Part A: Dashboard views
+
+## A1. NAV
+
+*Layout follows the CaseStudy "NAV – Daily" page (`~/CaseStudy`).*
+
+What the view shows: NAV per day = Σ market value over all rows of the daily holdings snapshot (B1), in SEK, broken down by instrument, instrument type and currency.
+
+- **NAV definition (decided):** NAV_t = Σ_i MV_i,t over every snapshot row, including cash accounts and derivative MTMs. Weight = MV / NAV (can be negative for short positions and derivatives).
+- [ ] History: daily NAV series over the 250-day window (requires valuing the book on each historical day, not only under scenarios), or only T-1 and T?
+- [ ] Display currency: SEK only, or toggle to local currency?
+- [ ] Tables (CaseStudy-style): holdings table (volume, local price, FX, clean MV, accrued, MV, weight), weight by type, weight by currency, top instruments by |weight|, gross/net exposure
+- [ ] Currency exposure: net exposure per currency (unhedged in v1)
+- [ ] Upcoming events: coupon dates, swap resets/payments, option expiries, barrier distance (% from spot)
+- [ ] Model reserve column: SLV − closed form BS (barrier), Bergomi − √variance strike (vol swap)
+- [ ] Charts: NAV time series, NAV by type (bar/treemap), currency exposure
+
+## A2. P&L explain (reconciliation)
+
+*Calculations follow the CaseStudy holdings decomposition (`~/CaseStudy`); only the math is borrowed, not the code or stack.*
+
+What the view shows: an exact, additive explanation of the change from NAV_{t-1} to NAV_t, per instrument, rolled up by type and currency, with a reconciliation table that must close.
+
+**Level 1: accounting decomposition (model-free, from the snapshots; decided).** Per instrument held at both t-1 and t, contributions in NAV weight (÷ NAV_{t-1}):
+
+| Component | Definition (CaseStudy convention) |
+| --- | --- |
+| Price | clean weight_{t-1} × local price return × X_t / X_{t-1} (price at the new FX rate, so no FX/price cross term is left over) |
+| FX | full weight_{t-1} × FX return (the whole local value, clean + accrued + receivable, revalues with FX) |
+| Carry | interest earned = Δ(accrued + receivable) + settled amount, in local ccy, at X_t. For derivatives: accrual on swap legs; theta is *not* here (it is a price effect, split out in level 2) |
+| Coupon / dividend settlement | − settled amount: the cash leaving the position. Nets to zero with the matching inflow into the cash account |
+| Other | MV_t − (MV_{t-1} + modelled change) when volume is unchanged: the unexplained part |
+| Cash flow (not performance) | the same gap when volume changed, plus entries/exits; kept out of contribution |
+
+- Derivatives with near-zero MTM (IRS, variance/vol swaps) use the CaseStudy linear-product form in amounts rather than returns: FX = L_{t-1}·ΔX, price = X_t·ΔL (L = local MTM).
+- Receivables: a coupon/dividend first becomes a receivable (MV − clean MV − accrued ≠ 0), then settles into cash. Tracking accrued + receivable together keeps carry correct across payment dates.
+- **Reconciliation identity (asserted in code):** NAV return = Σ contribution + Σ cash flow, residual ≈ 0 (float noise). A non-zero residual means the decomposition is broken, not that trading happened.
+
+**Level 2: risk-factor split of the price component (model-based).** Unlike CaseStudy (which only had prices), we have the pricers, so each instrument's price contribution is split further by revaluation:
+
+- [ ] Factors: equity spot, rates (per curve, or level/slope), vol surface, credit spread, time (theta / roll-down), correlation (basket), vol-of-vol (vol swap)
+- [ ] Method: Shapley over the factor groups (order-independent, 2^N revals per instrument), sequential waterfall (cheap, order-dependent), or greek-based Taylor as a cross-check
+- [ ] Unexplained = price contribution − Σ factor contributions; tolerance in bp of NAV
+- [ ] Is the FX split also Shapley (cross term shared), or the CaseStudy convention (price at new FX, exact and simpler)? Proposal: keep CaseStudy for FX, use Shapley only within the local price move
+
+**Diagnostics (CaseStudy-style)**
+
+- [ ] Hygiene checks per day: stale prices, sign flips, large price moves (> threshold), barrier hit, coverage of entries/exits
+- [ ] Contribution by instrument, by type, by currency; linked (compounded) contribution over the window
+- [ ] Reconciliation period: daily, linked into MTD / full window?
+- [ ] Charts: waterfall (level 1 components → level 2 factors), contribution table, reconciliation table
+
+## A3. Risk
+
+What the view shows: VaR/ES, sensitivities, and the risk contribution of each instrument and instrument type.
+
+- [ ] VaR/ES confidence levels (e.g. 95% / 97.5% / 99%) and horizon (1d; is 10d done by sqrt(10) scaling or overlapping windows?)
+- [ ] Historical scenario weighting: equal weight, or age-weighted (BRW) / vol-scaled (FHS)?
+- [ ] Full reval vs. greek-based (delta-gamma) VaR as a side-by-side comparison?
+- [ ] Contribution method: Euler / component VaR (risk-factor based), or marginal / incremental (remove-one)? Contribution for ES from the tail scenarios?
+- [ ] Sensitivity set: DV01 (parallel and key-rate buckets), delta, gamma, vega (bucketed by expiry/strike?), FX delta, correlation sensitivity for basket options, vanna/volga?
+- [ ] Bump sizes and method: absolute or relative bumps, central differences, smile behaviour (sticky strike or sticky moneyness)
+- [ ] Stress scenarios on top of the historical ones (e.g. 2008, 2020 Covid, 2022 rates)?
+- [ ] Backtesting: VaR exceedance plot (Kupiec test)?
+- [ ] Charts: P&L distribution histogram with VaR/ES markers, contribution bars, sensitivity ladders
+
+---
+
+# Part B: Building blocks
+
+## B1. Book / positions
+
+*Snapshot fields follow the CaseStudy holdings data (needed by the decomposition math).*
+
+**Two files (decided structure):**
+
+1. **Instrument / position file** (static terms, config-controlled): instrument_id, name, type, currency, volume/notional, terms (maturity, strike, barrier, coupon, fixed rate, legs, underlyings, observation dates).
+2. **Daily holdings snapshot** (generated by the pricer for each valuation date), one row per instrument, with at least the fields the decomposition needs:
+   `date, instrument_id, instrument_name, isin, instrument_type, currency, volume, local_price, fx_rate, market_value, clean_market_value, accrued_interest, coupon_pct, weight`, plus model columns (`model`, `model_price_benchmark`, MC standard error).
+
+   Identity checked per row: market_value = clean_market_value + accrued_interest (+ receivable on payment dates).
+
+**Proposed v1 book (10 lines + cash, no FX forwards):**
+
+| # | Type code | Instrument | Ccy | Model |
+| --- | --- | --- | --- | --- |
+| 1 | EQ | Swedish equity / OMXS30 ETF | SEK | Spot |
+| 2 | EQ | US equity / S&P 500 ETF | USD | Spot |
+| 3 | BOND | Swedish government bond | SEK | Discounting |
+| 4 | BOND | EUR bond (Bund or corporate, Z-spread) | EUR | Discounting + spread |
+| 5 | IRS | SEK STIBOR 3M swap (pay or receive fixed) | SEK | Multi-curve |
+| 6 | OPT | European put on Euro Stoxx 50 | EUR | BS |
+| 7 | BARR | Down-and-in put on Euro Stoxx 50 | EUR | SLV |
+| 8 | VARSWAP | Variance swap on Euro Stoxx 50 | EUR | Replication |
+| 9 | VOLSWAP | Volatility swap on Euro Stoxx 50 | EUR | Bergomi |
+| 10 | BASKET | Basket call (Euro Stoxx 50 / S&P 500 / OMXS30) | SEK (quanto?) | Multivariate MC |
+| – | CASH | Cash accounts SEK, EUR, USD (where coupons, dividends, swap payments and premiums land) | each | Nominal |
+
+- [ ] Confirm the list, sizes (NAV target, e.g. 100 MSEK) and terms (maturities, strikes, barrier level, notionals)
+- [ ] Static book, or a few scripted trades in the window (to exercise the "cash flow" / entries-exits path of the reconciliation)?
+- [ ] Inception dates: trades start before the window so accrued, realized variance and barrier history exist on day 1
+- [ ] Terms chosen so that calendar-driven events happen inside the window: an option expiry, a bond coupon payment, IRS resets/payments, ex-dividend dates. Market-driven events (barrier knock-in, variance spikes) are not forced (decided)
+- [ ] Basket: quanto into SEK, or composite (FX risk passed through)?
+- [ ] Cash accounts: no interest, or accrue at the OIS overnight rate (gives cash a carry line)?
+- [x] File format and storage for terms and snapshots; canonical column names and units (decided, see *Contract universe* below)
+- [ ] Barrier terms: barrier level, daily close monitoring, rebate
+- [ ] Volatility swap terms: maturity matching the variance swap?
+
+### Contract universe (decided, implemented)
+
+Every contract the book can hold, or that the market data refers to, has one row in a security master under `data/canonical/universe/`. It is built by `scripts/build_canonical.py`, and `docs/universe.md` is generated from it on every build.
+
+- **Registry in code** (`src/randr/canonical/contracts.py`): one `ContractType` per type code, holding:
+  - category, id pattern, lifecycle, market table, model, the sources that create it;
+  - typed `Term`s (name, dtype, unit, meaning, required).
+  The registry drives the Parquet schemas, the validation and the docs, so the three cannot drift apart.
+- **Types:**
+  - INDEX, FXPAIR, RATEIDX (reference)
+  - BOND (cash bond)
+  - FUT, OPT (listed)
+  - IRS, BARRIER, VARSWAP, VOLSWAP, BASKET (OTC, created by `universe.register_book` from the book's trades)
+  - CASH
+- **Identifiers:** deterministic and readable, the same from any source and any rebuild, e.g.:
+  - `OPT.OESX.20261218.P.4500`
+  - `FUT.FESX.202612`
+  - `BOND.SGB.20280512`
+  - `INDEX.SX5E`, `FX.EURSEK`, `RATE.STIBOR.3M`
+- **Files:**
+  - `instruments.parquet`: common header per instrument. Holds id, type, name, ccy, underlying, first/last seen, status (active, expired, matured, missing).
+  - `terms/<TYPE>.parquet`: type-specific terms, SCD2-versioned (`version, valid_from, valid_to`). A change in any term (e.g. a corporate-action strike adjustment) opens a new version, so history is never overwritten.
+  - `xref.parquet`: every source symbol mapped to its `instrument_id` with validity dates. This covers exchange symbols, OSI, ISIN and vendor tickers.
+- **Listed contracts are created from the exchanges' own series lists** (eurex/series_reference, cboe/series_list, cme/contract_specs, nasdaqnordic/instrument_list). Each list keeps the exchange's native columns in raw; an adapter per exchange maps it to the canonical terms.
+
+## B2. Market data (fully synthetic, decided)
+
+**Principle (decided):** all market data is synthetic, generated **once** with a fixed seed and never regenerated per run. The project is about the calculations, not data accuracy, but the data must look and behave like real market data. Everything is produced **as market quotes** (index levels, FX fixings, overnight fixings, par rates, bond clean prices, implied vols, dividends), never as model outputs, so a real feed can replace the generator later with nothing downstream changing.
+
+**Timeline (decided):** 5 years of business days (≈ 1,260). Covers the 250-day scenario window, calibration windows and trade inception history.
+
+**No scripted events (decided):** there is no artificial crash, hiking cycle or knock-in. The generator's dynamics only have to be *able* to produce realistic extremes (jumps, vol spikes, curve inversion, negative rates, basis blow-outs); whatever happens in the seeded path is what the book lives through. After generation, an event report lists which edge cases actually occurred (largest daily moves, vol peaks, inversions, negative-rate periods, barrier status).
+
+**Parameters (decided):** reasonable values, drawn once from plausible ranges (seeded) rather than hard-coded round numbers. Slow-moving parameters (swap spreads, tenor basis, SSVI skew/curvature, dividend yields, correlations) are themselves time-varying with small noise (mean-reverting jitter), so nothing is perfectly constant. The true parameters are stored separately (see storage) for validation only.
+
+### Generator design
+
+| Data | Generation method | Must be able to produce |
+| --- | --- | --- |
+| Policy rates (Riksbank, ECB, Fed) | Discrete moves on meeting dates (±25 bp, occasionally ±50 bp), move probabilities driven by a latent macro factor; rare inter-meeting moves; no floor at zero | Negative rates, cycles, surprise moves |
+| Overnight fixings (SWESTR, €STR, SOFR) | Policy rate + spread + noise; month-end / quarter-end spikes (mainly SOFR) | Spikes, policy steps |
+| Government curves (SEK, EUR, USD) | Nelson-Siegel(-Svensson) factors per currency as mean-reverting processes, short end linked to the policy rate, correlated across currencies | Inversion, negative yields, steepening |
+| OIS par swap rates | Govt par yield + swap spread per tenor (jittered, widens with stress factor) | Spread moves |
+| IBOR par swaps (STIBOR 3M, EURIBOR 6M) and fixings | OIS + tenor basis (≈ 10–30 bp, jittered, jumps with the stress factor); fixing = compounded overnight over the tenor + basis | Basis blow-out |
+| Bond clean prices | PV off the govt curve + small idiosyncratic noise | Small non-zero Z-spread |
+| Equity indices (Euro Stoxx 50, S&P 500, OMXS30) | Correlated log-returns with variance from a 2-factor Bergomi process (negative spot–vol correlation) + Merton jumps with stochastic intensity linked to the variance level; correlations rise with the variance level | Crashes, vol clustering, leverage effect, correlation breakdown, all emerging rather than scripted |
+| Implied vol surfaces | SSVI per index per day: θ(T) from the Bergomi forward variance curve ξ_t(T) + small variance risk premium; ρ, φ depend on the vol level (steeper skew when vol is high) plus jitter | Term-structure inversion, skew steepening; no-arbitrage checked daily |
+| Vol-of-vol | The generator's Bergomi parameters (drawn once) | Known truth for the calibration test |
+| FX (EURSEK, EURUSD; USDSEK triangulated) | Correlated GBM with stochastic vol + jumps; SEK correlated with equity drawdowns | Sharp SEK moves |
+| Dividends | Discrete dividends on a seasonal schedule (spring-heavy for Euro Stoxx 50 / OMXS30, quarterly for S&P 500), size = jittered yield × index level | Visible ex-dividend drops |
+
+### Storage: as if ingested from real sources (decided)
+
+The generator acts as a set of **mock vendor sources** (e.g. "central bank", "exchange", "rates vendor", "vol vendor"), each with its own conventions. A **data ingester** pulls from them exactly as it would from a real API and writes the **raw layer as parquet**, untouched:
+
+- Layout: `data/raw/<source>/<dataset>/as_of_date=YYYY-MM-DD/*.parquet` (one partition per ingestion day)
+- Raw schema (long format, vendor-like): `as_of_date, value_date, quote_time, source, dataset, ticker, field, tenor, strike, value, unit, currency, ingested_at, batch_id`
+- Vendor conventions kept as raw: rates in percent, vols in percent, bond prices clean per 100, FX as market quotes (EURSEK, EURUSD), tenors as strings ("3M", "10Y"), source-specific tickers and timestamps in each source's local time
+- Raw quirks the ingester must preserve (not fix): stale quotes on local holidays, the occasional missing day, an outlier / fat-finger print, a late correction (re-sent value with a later `ingested_at`)
+- A separate **cleaning / normalization step** reads raw → canonical (decimal units, one business-day grid, canonical tickers, outliers handled, corrections applied, every fix logged)
+- Generator truth (seed, drawn parameters, latent factors) is stored outside `data/raw` (e.g. `data/_generator_truth/`) and is only read by validation tests, never by the pipeline
+
+### Mock vendors and datasets (decided, implemented)
+
+25 datasets from 14 mock vendors. Publication times are in the vendor's local zone; each vendor follows its own calendar (SE = Swedish, TARGET, US, VENDOR = publishes every weekday and republishes the prior value on local holidays). T+1 means a fixing for value date *d* is published on the next business day.
+
+| Source | Datasets | Calendar | Publishes | Units as delivered |
+| --- | --- | --- | --- | --- |
+| riksbank | policy_rate, swestr (T+1), govt_yields | SE | 09:30 / 11:00 / 17:30 | percent |
+| swedbankers | stibor | SE | 11:05 | percent |
+| ecb | policy_rates, estr (T+1), aaa_yield_curve (T+1), fx_reference | TARGET | 15:00 / 08:00 / 12:00 / 16:00 | percent; FX as quoted |
+| emmi | euribor | TARGET | 11:00 | percent |
+| nyfed | fed_funds_target, sofr (T+1) | US | 08:00 | percent |
+| ustreasury | par_yield_curve | US | 18:00 | percent |
+| rateslink | ois_swaps, ibor_swaps | VENDOR | 16:15 | percent, tenors as strings |
+| bondfeed | bond_reference, govt_bond_prices | VENDOR | 06:00 / 17:45 | clean per 100, accrued |
+| stoxx, spdji, nasdaqnordic | index_close, index_dividends | TARGET / US / SE | 17:15–18:30 | index points |
+| volfeed | equity_vol_surface, implied_dividends | VENDOR | 22:30 | vol in percent, strike in % of spot |
+| fxfeed | spot_snapshot | VENDOR | 15:00 London | bid / mid / ask |
+
+- Raw schema as built: `as_of_date, value_date, quote_time, source, dataset, ticker, field, tenor, strike, value, unit, currency, ingested_at (UTC), batch_id`. A correction is a second file for the same as-of date with batch suffix `-c01` and a later `ingested_at`
+- Parameter ranges: `config/generator.yaml`, seed 20261128, 2021-11-29 to 2026-11-27. Drawn values go to `data/_generator_truth/params.json`
+- Quirk model: Poisson-many missing days, outliers and late corrections per dataset (mean 2 / 2 / 3 over the history), random stale prints (p = 0.0004 per record), holiday republication by VENDOR-calendar feeds. Every injected quirk is listed in `data/_generator_truth/quirk_log.parquet`, so the checks can be tested against it
+- Truth files (validation only): params, latent equity / rates / FX / bond / SSVI states, stress factor, policy meetings, quirk log, `event_report.md`
+- Commands: `uv run python scripts/generate_market_data.py` (generate and ingest, once), `uv run python scripts/build_market_dashboard.py` (monitor)
+- What the seeded path produced (from the event report): SX5E 4239 → 3025 with a −49.8 % max drawdown, SPX −30.5 %, OMXS30 −39 %, 18 jump days; SEK policy 0 → 1.75 % (peak 2.5 %), EUR −0.5 → 1.5 % (peak 3 %), USD 0.125 → 3.125 %; 22 days of negative SWESTR and 17 of negative €STR; EUR 2s10s inverted on 407 days; EURSEK between 9.05 and 11.64
+
+### Market data monitor (decided, implemented)
+
+A static page, `reports/market_data.html`, that looks at the raw layer the way a desk would look at real vendor data before NAV and risk run. It reads `data/raw` only, never the truth files. Code: `src/randr/dashboard/market_data/` (`data.py` loads and checks, `build.py` shapes the series, `template.html` / `style.css` / `app.js` render with Plotly, inlined into one file).
+
+- **Morning check** (landing page): the as-of date and one sentence verdict; a delivery board with one row per feed on a 06:00–02:00 Stockholm timeline, showing the usual arrival window (10th–90th percentile of history), the median, today's first file and a status (on time, late = after p90 + 30 min, missing, not due); issues from the past week; an inventory of every dataset (calendar, publication time, records, and counts per issue kind)
+- **Rates**: latest values with 1D / 1W / 1M changes in bp; policy vs. overnight per currency; OIS par curves today vs. 1M and 1Y ago; 2s10s slope; IBOR minus OIS; government curves; 10Y yields
+- **Bonds**: monitor table with clean price, change, accrued and a yield solved from the clean price; price history per issuer
+- **Equities**: levels rebased, drawdown, 1M ATM implied vs. 21-day realised, rolling 63-day correlation, monthly dividends, implied dividends by year
+- **Vol surfaces** (per index): smiles by expiry, ATM term structure today vs. 1M / 1Y ago, ATM history, 3M 90–110 skew, latest surface as a heatmap
+- **FX**: levels, realised vol, USDSEK triangulation residual in pips, fxfeed snapshot vs. ECB fix in bp
+- **Data quality**: issues by dataset and month, issues by kind per quarter, and a filterable log of every issue
+
+Checks run on the raw layer: missing deliveries (calendar business day without a file), late corrections (value changed by a later batch), suspected outliers (robust z-score on returns that reverts next day), stale prints (value repeats while the series normally moves), holiday republication (vendor repeats values on a day the underlying market was closed, counted once per day per market).
+
+Normalisation used for display, and the rules the cleaning step in B2 should follow: the latest-ingested value wins; suspected outliers are dropped from charts but kept in the log; SOFR month-end and quarter-end spikes are real and are never cleaned; fixings are plotted by value date.
+
+Presentation: light and dark themes (follows the system, with a toggle that remembers an explicit choice), keyboard-scrollable tables, charts drawn only when scrolled into view, a range selector (3M / 1Y / 3Y / All) per page, and a layout that works on a phone.
+
+### Listed contracts that age (decided, implemented)
+
+Exchange-listed options and futures are fixed contracts that age, not constant-maturity points re-struck every day.
+
+- **Expiries:**
+  - Third Friday of the month, moved back to the previous trading day on an exchange holiday.
+  - Monthly options are listed 3 months ahead and quarterlies 24 months ahead.
+  - Futures: the three nearest quarterlies.
+- **Strikes:**
+  - Listed on a product grid; a strike is added when it comes within spot × (1 ± h), with h = 0.15 for T ≤ 3M, 0.25 for T ≤ 1Y and 0.40 beyond.
+  - Strikes are never delisted before expiry, so a position can always be marked.
+- **Daily settlement:**
+  - Black on the forward, with SSVI total variance at the contract's own remaining T and moneyness, rounded to the exchange tick.
+  - On expiry the price is the intrinsic value against the index close.
+  - IV is not published below 2 ticks or on expiry day.
+- **Raw settlement datasets** (long quote schema; symbology and units as each exchange publishes them):
+  - eurex/daily_settlement (OESX, FESX)
+  - cboe/spx_settlement (SPX, OSI symbols, IV as a decimal)
+  - cme/eod_settlement (ES)
+  - nasdaqnordic/derivatives_settlement (OMXS30 options and futures)
+- **Generator truth:** `listed_options.parquet` and `listed_futures.parquet` hold the listing calendar.
+
+### Canonical market data (decided, implemented)
+
+Built by `scripts/build_canonical.py` into `data/canonical/market/`. Parquet, zstd, written with pyarrow. Large tables are hive-partitioned by `year=`.
+
+| Table | Key | Content |
+| --- | --- | --- |
+| option_eod | date, instrument_id | settle_price, implied_vol (decimal) |
+| future_eod | date, instrument_id | settle_price |
+| bond_eod | date, instrument_id | clean price, accrued, yield |
+| index_eod | date, instrument_id | close |
+| fx_eod | date, instrument_id | mid (bid/ask where quoted) |
+| rate_fixings | date, instrument_id | fixing (decimal) |
+| curve_quotes | date, curve_id, tenor | constant-maturity quotes (swaps, govt yields, par yields) |
+| vol_surface | date, underlying_id, tenor, moneyness | implied vol (decimal) |
+| implied_dividends | date, underlying_id, year | dividend points |
+
+Contracts that age are keyed by instrument. Constant-maturity observables are keyed by curve or underlying plus a tenor, because no contract stands behind them.
+
+**Cleaning rules.** Each applied correction and each dropped print is written to `quality/fixes.parquet`. The rules:
+
+- The latest ingested print wins, which applies late corrections.
+- Holiday republications are dropped.
+- Spike-and-revert outliers are dropped from time series. SOFR month-end spikes are exempt, because they are real.
+- Option chains are checked cross-sectionally:
+  - Prices: a butterfly test on adjacent strikes, with a tolerance of 4 ticks + 3%. The sign pattern decides which print is wrong, so its good neighbours are kept.
+  - IVs: a point more than a factor 1.5 from its neighbours is dropped.
+  - Time-series tests are not used here, because a cheap short-dated option can triple in a day for real.
+- Units become decimal.
+- Symbols are mapped through `xref`, valid on the as-of date.
+
+On the current data, every injected fat-finger print is caught. About 98% of the dropped option prices are injected quirks.
+
+### Open
+
+- [x] Cleaning step raw → canonical (decimal units, canonical ids), reusing the monitor's checks and logging every fix
+- [ ] Generator validation tests against the truth files: SSVI no-arbitrage every day, curve bootstrap reprices all quotes, USDSEK triangulation, Bergomi calibration recovers the drawn params, checks find the quirks in `quirk_log.parquet`
+- [ ] Whether the 250-day scenario window contains a stress period (no forcing, decided): note it in the write-up
+
+## B3. Curves
+
+- [ ] Curve set: OIS discount curve per currency (EUR, USD, SEK) + projection curves (EURIBOR 6M, STIBOR 3M, SOFR)
+- [ ] Collateral / CSA assumption: discount in the cash flow currency's OIS curve, or in SEK with cross-currency basis (ignored in v1?)
+- [ ] Bootstrap method: sequential vs. global solve
+- [ ] Interpolation: log-linear discount factors, linear zero, monotone convex
+- [ ] Bond discounting: govt curve, or OIS + Z-spread calibrated to market price?
+- [ ] Curve day count: v1 uses 1/252; when do we switch to ACT/360, 30/360 per leg?
+- [ ] Library: QuantLib vs. own implementation
+
+## B4. Vol surfaces
+
+- [ ] Parametrization: SVI / SSVI per expiry, SABR, or interpolated grid
+- [ ] Arbitrage checks: calendar and butterfly (no-arb SSVI?)
+- [ ] Interpolation in time: total variance linear in T
+- [ ] Local vol extraction (Dupire) needed for SLV: requires a smooth, arbitrage-free surface (another reason for SSVI)
+- [ ] Scenario dynamics: how does the surface move under a historical scenario? (ATM shift only, parallel in vol, ATM + skew + term PCA; sticky strike vs. sticky moneyness)
+
+## B5. Equity / vol models (BS, SLV, Bergomi)
+
+Each model has an instrument that actually needs it (decided):
+
+| Model | Prices | Why a simpler model is not enough |
+| --- | --- | --- |
+| Black-Scholes + implied vol surface | European vanilla option | Not needed: the surface vol at (K, T) gives the market price by construction |
+| Static replication (no model) | Variance swap | Model-free given the smile; its term structure also gives the initial forward variance curve ξ₀(t) for Bergomi |
+| SLV (Heston + leverage function) | Barrier option | Price depends on the joint distribution over time, not only on the vanillas; LV and SV fit the same vanillas and disagree on the barrier. Closed form BS (Reiner-Rubinstein) uses one σ and cannot match the vol at both the strike and the barrier |
+| Bergomi (2-factor) | Volatility swap | Fair strike = √(variance strike) − convexity adjustment, which is driven by vol-of-vol; the vanillas don't pin this down |
+| Multivariate (correlated) | Basket option | Depends on correlation (see B6) |
+
+- [ ] Black-Scholes: closed form for vanillas, used for greeks and as the baseline
+- [ ] SLV: Heston params (calibrated to vanillas, or set by hand), mixing fraction, leverage function calibration (particle method vs. PDE)
+- [ ] SLV numerics: MC (daily steps to match monitoring) or 2D PDE; Brownian bridge / BGK correction for discrete monitoring
+- [ ] SLV validation: with flat vol and no vol-of-vol it must reproduce Reiner-Rubinstein (with BGK shift)
+- [ ] Bergomi: 2-factor params (vol-of-vol, mean reversions, correlations), ξ₀(t) from the variance swap strip, vol-of-vol calibrated to the synthetic surface history (true generator params known, so calibration can be checked)
+- [ ] Bergomi validation: variance swap strike priced with Bergomi must equal the replication value (ξ₀ consistency); vol swap convexity → 0 as vol-of-vol → 0
+- [ ] Alternative Bergomi instrument: forward-start ATM option (forward smile) instead of, or in addition to, the vol swap?
+- [ ] Recalibration under scenarios: SLV leverage function recalibrated on each shocked surface, or Heston params + leverage kept fixed? Bergomi vol-of-vol kept fixed, ξ₀ shifted?
+- [ ] Model reserve on the dashboard: barrier (SLV − closed form BS), vol swap (Bergomi vs. √variance strike)
+
+## B6. Multivariate / correlation model
+
+- [ ] Purpose: basket option pricing
+- [ ] Choice: correlated GBM with a constant correlation matrix, Gaussian/t copula over SLV marginals, or a multi-asset LV
+- [ ] Correlation estimation: historical window (length, EWMA?), shrinkage, PSD fix
+- [ ] Correlation under scenarios: kept fixed, or re-estimated?
+
+## B7. Pricing
+
+Per instrument class (v1 production choice first, alternatives in brackets):
+
+| Instrument | Model / method | Numerics | Market data needed for (re)valuation | Output units |
+| --- | --- | --- | --- | --- |
+| Equity | S × qty × FX | Closed form | Spot price, FX spot (local ccy → SEK), dividends (ex-date between T-1 and T for P&L explain) | SEK |
+| Bond (fixed, bullet) | Σ CF·D(t), D from discount curve + Z-spread | Closed form | Discount curve (govt or OIS) in bond ccy, Z-spread / credit spread (calibrated to market clean price), accrued interest schedule, FX spot | SEK; clean/dirty price, yield |
+| IRS (fixed vs. float) | Multi-curve: OIS discounting, IBOR/RFR projection | Closed form (Σ fixed CFs vs. projected float CFs) | OIS curve (discounting), projection curve (EURIBOR 6M / STIBOR 3M / SOFR), last fixing for the current float period, FX spot | SEK; par rate, PV01 |
+| Vanilla equity option (European) | Black-Scholes with vol from the surface (strike/expiry) | Closed form | Spot, implied vol surface (vol at K, T), discount curve, dividend yield / discrete dividends (or forward from put-call parity), FX spot | SEK; greeks per unit |
+| Barrier option (e.g. down-and-in put, daily monitored) | SLV [benchmark: Reiner-Rubinstein closed form BS with BGK shift] | Monte Carlo (daily steps, common random numbers) or 2D PDE | Spot, full implied vol surface (→ local vol), SLV params (Heston + leverage function), discount curve, dividends, past fixings (has the barrier already been hit?), FX spot | SEK; greeks per unit |
+| Basket option | Multivariate GBM with per-asset vol at basket-equivalent strike [benchmark: moment matching (Lévy / Gentle) closed form; SLV marginals + copula] | Monte Carlo (Sobol + antithetic, control variate = geometric basket closed form) | Spots of all constituents, implied vols per constituent (at relevant strike), correlation matrix, discount curve, dividends per constituent, FX spots (+ FX vol and equity-FX correlation if quanto) | SEK |
+| Variance swap | Static replication (Carr-Madan log-contract strip) for fair strike; MTM = accrued realized variance + remaining fair variance | Numerical integration over the OTM option strip (closed form given the surface) | Full smile of the vol surface to maturity (OTM puts and calls), discount curve, forward / dividends, realized daily returns since start (accrued variance), FX spot | SEK; vega notional, variance notional |
+| Volatility swap | 2-factor Bergomi, ξ₀(t) from the variance swap strip [benchmark: √(variance strike) without convexity adjustment] | Monte Carlo | Full vol surface (for ξ₀ via replication), Bergomi params incl. vol-of-vol (calibrated to the synthetic surface history), discount curve, realized returns since start, FX spot | SEK; vega notional |
+| Cash account | Nominal × FX (+ overnight accrual if chosen) | Closed form | FX spot, overnight rate | SEK |
+| FX (conversion) | Spot conversion to SEK | Closed form | EURSEK, USDSEK spot (EURUSD as a consistency check) | SEK |
+
+- [ ] Confirm production vs. benchmark model per row
+- [ ] MC settings (basket, barrier, vol swap): paths, seed, common random numbers across scenarios (needed for stable P&L and greeks)
+- [ ] Barrier greeks near the barrier: smoothing / larger bumps / pathwise with Brownian bridge
+- [ ] Greeks: analytic (BS), bump-and-reval, or pathwise / AAD for MC
+- [ ] Vanilla options: European only in v1?
+- [ ] Variance swap: cap? Treatment of the strike gaps / wing extrapolation in the replication
+
+## B8. Scenarios
+
+- [ ] Risk factors: equity spots, FX spots, curve pillars (per curve, per tenor), vol surface factors (ATM per expiry / SVI params / PCA), Z-spreads, (correlation?)
+- [ ] Shock type per factor: relative (log returns) for spots, FX and vols; absolute (bp) for rates and spreads
+- [ ] Window: last 250 business days; behaviour with missing data on Swedish holidays
+- [ ] Shocks applied to today's market (historical simulation), not historical levels
+
+## B9. Revaluation engine
+
+- [ ] Full revaluation for all instruments × 250 scenarios (+ base + bumps for greeks)
+- [ ] Rebuild curves/surfaces per scenario, or shock the built objects directly?
+- [ ] Performance budget: ~10 positions × 250 scenarios; MC basket is the bottleneck → vectorize / reduce paths / cache
+- [ ] Output format: P&L matrix [scenario × instrument] stored, so risk and attribution both read it
+- [ ] Theta / time decay: do scenarios include a 1-day roll (horizon) or are they instantaneous?
+
+## B10. Risk & P&L explain engine
+
+- [ ] Computation of VaR/ES and contributions from the P&L matrix (see A3)
+- [ ] Level 1 decomposition: reimplement the CaseStudy formulas (price / FX / carry / settlement / other / cash flow) to our snapshot schema, with derivatives and cash accounts added
+- [ ] Level 2: Shapley / waterfall implementation; number of factor groups N (cost 2^N revals per instrument)
+- [ ] Reconciliation table per day: sum_weight_prev, sum_contribution, sum_cash_flow, nav_return, residual, asserted in code
+- [ ] Euler risk contribution by type (as in CaseStudy), here with the 250 full-reval scenarios rather than a short history
+
+## B11. Dashboard / output
+
+- Decided for market data: the monitor in B2 is a static HTML page (Plotly, one self-contained file built by a script). The A1–A3 views should reuse its look, theme handling and build pattern
+
+- [ ] Tooling: static HTML (Plotly / Altair), Streamlit exported, Jupyter → HTML, Quarto
+- [ ] One page with three tabs (A1–A3), or three separate pages
+- [ ] Refresh: a single script regenerates everything from a market data snapshot
+
+## B12. Validation & testing
+
+- [ ] Pricer unit tests against QuantLib / textbook values (BS, bond, swap par = 0 at inception)
+- [ ] Curve repricing test: bootstrap instruments reprice to < 0.01 bp
+- [ ] MC convergence / standard error report for the basket
+- [ ] Greek check: analytic vs. bump
+- [ ] P&L explain residual within tolerance
+
+## B13. Tech stack & project structure
+
+- [ ] Language / libs: Python, numpy, pandas, QuantLib-Python?, scipy, plotly
+- [ ] Repo layout (`data/`, `src/marketdata`, `src/curves`, `src/models`, `src/pricing`, `src/risk`, `src/dashboard`)
+- [ ] Config: YAML for book, conventions and scenario settings
+
+## B14. Write-up (2 pages)
+
+- [ ] Structure: setup & data → models → results (NAV, P&L explain, risk) → limitations
+- [ ] Which charts and tables go in from the dashboard

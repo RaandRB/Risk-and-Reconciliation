@@ -1,0 +1,28 @@
+[project]
+name = "randr"
+version = "0.1.0"
+description = "Multi-asset book on a synthetic market: full revaluation, risk and NAV reconciliation"
+authors = [
+    { name = "RaandRB", email = "rasmuspostbox@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "holidays>=0.109",
+    "numpy>=2.4.6",
+    "pandas>=3.1.1",
+    "plotly>=7.2.0",
+    "pyarrow>=26.0.1",
+    "pyyaml>=6.0.4",
+    "scipy>=1.17.1",
+    "tzdata>=2026.6",
+]
+
+
+[build-system]
+requires = ["uv_build>=0.10.8,<0.11.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
