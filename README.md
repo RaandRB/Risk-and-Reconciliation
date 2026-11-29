@@ -17,7 +17,7 @@ Design: [SPEC.md](SPEC.md). Open choices with background and options: [docs/deci
 
 ### Stage 2: Risk dashboard
 
-- [ ] Curve fitting: OIS discount and IBOR projection curves per currency, bond Z-spreads
+- [ ] Curve fitting: OIS discount and IBOR projection curves per currency
 - [ ] Surface fitting: eSSVI per index and day, butterfly and calendar checks, Lee-consistent wings
 - [ ] Pricers: bonds, IRS, BS vanillas, SLV barrier, Bergomi vol swap, variance swap, basket
 - [ ] Full revaluation engine: P&L matrix [scenario × instrument]
@@ -43,6 +43,8 @@ Design: [SPEC.md](SPEC.md). Open choices with background and options: [docs/deci
 ## V2
 
 - [ ] Surface fit: short-end ATM skew that stays finite at T → 0; wing slopes fitted separately from the ATM shape, capped below Lee's bound; event (W-shaped) smiles
+- [ ] Curve interpolation: monotone convex (Hagan-West) in place of the cubic spline
+- [ ] Bond Z-spreads over OIS per bond (today: government-minus-OIS gap per maturity)
 - [ ] OIS front end on central bank meeting dates (needs a generator change)
 - [ ] GARCH filtering as a full alternative to EWMA; PCA-based curve shocks
 
