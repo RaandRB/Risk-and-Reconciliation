@@ -1,11 +1,11 @@
 # Risk and Reconciliation
 
 A multi-asset book (EUR, USD, SEK) on a fully synthetic market: full revaluation, risk, and NAV reconciliation.
-Design decisions and open questions live in [SPEC.md](SPEC.md).
+Design: [SPEC.md](SPEC.md). Open choices with background and options: [docs/decisions.md](docs/decisions.md).
 
-## Stages
+## V1
 
-### V1: Synthetic market and data layer (done)
+### Stage 1: Synthetic market and data layer (done)
 
 - [x] Seeded 5-year market (29 Nov 2021 to 27 Nov 2026): 2-factor Bergomi equities with jumps, SSVI surfaces, policy-driven rates with Nelson-Siegel curves, FX, government bonds, dividends
 - [x] Listed options and futures that age to expiry and settle at intrinsic
@@ -15,10 +15,10 @@ Design decisions and open questions live in [SPEC.md](SPEC.md).
 - [x] Explainer with every model and chart formula (`reports/how_it_works.html`)
 - [x] Contract universe docs (`docs/universe.md`)
 
-### V2: Risk dashboard
+### Stage 2: Risk dashboard
 
 - [ ] Curve fitting: OIS discount and IBOR projection curves per currency, bond Z-spreads
-- [ ] Surface fitting: SSVI per index and day, arbitrage checks
+- [ ] Surface fitting: eSSVI per index and day, butterfly and calendar checks, Lee-consistent wings
 - [ ] Pricers: bonds, IRS, BS vanillas, SLV barrier, Bergomi vol swap, variance swap, basket
 - [ ] Full revaluation engine: P&L matrix [scenario × instrument]
 - [ ] Volatility filtering and fitting: EWMA / GARCH per risk factor, standardised residuals
@@ -28,7 +28,7 @@ Design decisions and open questions live in [SPEC.md](SPEC.md).
 - [ ] Backtesting (Kupiec)
 - [ ] Dashboard page
 
-### V3: NAV reconciliation and P&L explain dashboard
+### Stage 3: NAV reconciliation and P&L explain dashboard
 
 - [ ] Book: final positions, sizes and terms (B1), trades and cash flows inside the window
 - [ ] Daily NAV history with holdings, weights, currency exposure and upcoming events
@@ -40,6 +40,12 @@ Design decisions and open questions live in [SPEC.md](SPEC.md).
 - [ ] Linked contributions over MTD and the full window
 - [ ] Dashboard page and 2-page write-up
 
+## V2
+
+- [ ] Surface fit: short-end ATM skew that stays finite at T → 0; wing slopes fitted separately from the ATM shape, capped below Lee's bound; event (W-shaped) smiles
+- [ ] OIS front end on central bank meeting dates (needs a generator change)
+- [ ] GARCH filtering as a full alternative to EWMA; PCA-based curve shocks
+
 ## Run
 
 ```sh
@@ -48,6 +54,7 @@ uv run python scripts/generate_market_data.py      # data/raw + data/_generator_
 uv run python scripts/build_canonical.py           # data/canonical + docs/universe.md
 uv run python scripts/build_market_dashboard.py    # reports/market_data.html
 uv run python scripts/build_writeup.py             # reports/how_it_works.html
+uv run python scripts/build_curves_surfaces.py     # reports/curves_and_surfaces.html
 uv run pytest
 ```
 

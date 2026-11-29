@@ -26,6 +26,10 @@ MEETINGS = {
     "USD": dict(months=[1, 3, 5, 6, 7, 9, 10, 12], weekday=2, nth=-1, effective_lag=1),
 }
 
+# Effective lower bound on the policy rate. The Fed has never set a target range below 0-0.25%, so the USD rate
+# (the middle of the range) stops at 0.125%. The Riksbank and ECB did go negative (-0.50%), so SEK and EUR are free.
+POLICY_FLOOR = {"USD": 0.00125}
+
 # Synthetic government bonds (invented issues; ISIN-like codes are marked SYN).
 BONDS = [
     # id, ccy, coupon %, maturity, issue date
@@ -145,24 +149,6 @@ def _valid(y, m, d):
         return False
 
 
-def _seasonal_weights(dates, index):
-    """Share of the annual dividend going ex on each business day (sums to 1 over a full year)."""
-    prof = _season_profile(dates.dayofyear.values.astype(float), index)
-    full = pd.bdate_range(f"{dates[0].year}-01-01", f"{dates[-1].year}-12-31")
-    tot = pd.Series(_season_profile(full.dayofyear.values.astype(float), index), index=full).groupby(full.year).sum()
-    return prof / tot.reindex(dates.year).values
-
-
-def _season_profile(doy, index):
-    if index == "SPX":
-        prof = 1 + sum(0.6 * np.exp(-0.5 * ((doy - c) / 8) ** 2) for c in (45, 135, 225, 315))
-    elif index == "SX5E":
-        prof = 0.35 + 6.0 * np.exp(-0.5 * ((doy - 125) / 18) ** 2)
-    else:  # OMXS30: Swedish AGM season
-        prof = 0.15 + 8.0 * np.exp(-0.5 * ((doy - 110) / 16) ** 2)
-    return prof
-
-
 def simulate(p: dict, cal, rng: np.random.Generator) -> World:
     dates = pd.bdate_range(p["start"], p["end"])
     n = len(dates)
@@ -193,7 +179,6 @@ def simulate(p: dict, cal, rng: np.random.Generator) -> World:
     S = np.array([e["indices"][i]["start"] for i in names])
     q = np.array([e["indices"][i]["div_yield"] for i in names])
     mu = np.array([e["indices"][i]["erp"] for i in names]) + 0.02
-    seas = np.stack([_seasonal_weights(dates, nm) for nm in names], axis=1)
     jscale = rng.uniform(0.7, 1.3, size=m)
     kbar = np.exp(e["jump_mean"] + 0.5 * e["jump_std"] ** 2) - 1
 
@@ -220,8 +205,9 @@ def simulate(p: dict, cal, rng: np.random.Generator) -> World:
             J = Jc * jscale * rng.uniform(0.85, 1.15, size=m)
             jump_total[t + 1] = Jc
         ret = (mu - 0.5 * v - lam * kbar) * DT + np.sqrt(v * DT) * zs + J
-        D = S * q * seas[t + 1] * rng.lognormal(-0.08, 0.4, size=m)
-        S = S * np.exp(ret) - D
+        S_cum = S * np.exp(ret)
+        D = S_cum * (1 - np.exp(-q * DT))  # continuous dividend yield: the index gives up q*dt of its value every day
+        S = S_cum - D
         divs[t + 1], jumps[t + 1] = D, J
         X = np.stack([_ou_step(X[:, 0], k1, 1.0, Z[t, :, 0]), _ou_step(X[:, 1], k2, 1.0, Z[t, :, 1])], axis=1)
         X[:, 0] += e["jump_vol_kick"] * np.abs(J) / (nus * alpha * (1 - th))
@@ -266,6 +252,8 @@ def simulate(p: dict, cal, rng: np.random.Generator) -> World:
             if a > 0.00125 and rng.uniform() < prob:
                 step = 0.0075 if a > 0.02 else 0.005 if a > 0.01 else 0.0025
                 step *= np.sign(gap)
+            if ccy in POLICY_FLOOR:  # a cut cannot take the rate below the floor
+                step = max(step, POLICY_FLOOR[ccy] - (cur + sum(pending.values())))
             pending[eff] = step
             cur_after = cur + sum(pending.values())
             rows.append(dict(announce=ann, effective=eff, change=step, rate_after=cur_after))

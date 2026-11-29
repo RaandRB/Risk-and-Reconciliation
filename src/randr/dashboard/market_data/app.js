@@ -19,7 +19,7 @@ const SECTIONS = [
   { id: "bonds", title: "Bonds", intro: "Swedish and German government bonds from bondfeed. Yield is solved here from the vendor's clean price and accrued interest, with annual coupons and continuous compounding." },
   { id: "equity", title: "Equities", intro: "Closes, dividends and option-implied dividends for the Euro Stoxx 50, S&P 500 and OMX Stockholm 30. Index changes in percent, vol changes in vol points." },
   { id: "vol", title: "Vol surfaces", intro: "End-of-day implied vol from volfeed: nine expiries from one week to two years, strikes from 60% to 140% of spot." },
-  { id: "fx", title: "FX", intro: "The fxfeed 16:00 London snapshot and the ECB reference rates. Changes in percent." },
+  { id: "fx", title: "FX", intro: "The fxfeed 15:00 Stockholm snapshot and the ECB reference rates. Changes in percent." },
   { id: "quality", title: "Data quality", intro: "Every issue the checks found in the raw layer, newest first. Charts hide suspected outliers; this log keeps them." },
 ];
 const KIND_ORDER = ["Missing delivery", "Late correction", "Suspected outlier", "Stale print", "Holiday republication"];

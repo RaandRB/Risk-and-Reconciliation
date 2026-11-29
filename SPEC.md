@@ -199,7 +199,7 @@ Every contract the book can hold, or that the market data refers to, has one row
 | Implied vol surfaces | SSVI per index per day: θ(T) from the Bergomi forward variance curve ξ_t(T) + small variance risk premium; ρ, φ depend on the vol level (steeper skew when vol is high) plus jitter | Term-structure inversion, skew steepening; no-arbitrage checked daily |
 | Vol-of-vol | The generator's Bergomi parameters (drawn once) | Known truth for the calibration test |
 | FX (EURSEK, EURUSD; USDSEK triangulated) | Correlated GBM with stochastic vol + jumps; SEK correlated with equity drawdowns | Sharp SEK moves |
-| Dividends | Discrete dividends on a seasonal schedule (spring-heavy for Euro Stoxx 50 / OMXS30, quarterly for S&P 500), size = jittered yield × index level | Visible ex-dividend drops |
+| Dividends | Continuous dividend yield q per index: the index gives up q·dt of its value every day, published as daily dividend points. Consistent with the F = S·e^{(r−q)T} forward used by the vol grid and listed contracts | Price index grows at μ − q |
 
 ### Storage: as if ingested from real sources (decided)
 
@@ -224,11 +224,11 @@ The generator acts as a set of **mock vendor sources** (e.g. "central bank", "ex
 | emmi | euribor | TARGET | 11:00 | percent |
 | nyfed | fed_funds_target, sofr (T+1) | US | 08:00 | percent |
 | ustreasury | par_yield_curve | US | 18:00 | percent |
-| rateslink | ois_swaps, ibor_swaps | VENDOR | 16:15 | percent, tenors as strings |
-| bondfeed | bond_reference, govt_bond_prices | VENDOR | 06:00 / 17:45 | clean per 100, accrued |
+| rateslink | ois_swaps, ibor_swaps | VENDOR | 15:00 Stockholm | percent, tenors as strings |
+| bondfeed | bond_reference, govt_bond_prices | VENDOR | 06:00 London / 15:00 Stockholm | clean per 100, accrued |
 | stoxx, spdji, nasdaqnordic | index_close, index_dividends | TARGET / US / SE | 17:15–18:30 | index points |
-| volfeed | equity_vol_surface, implied_dividends | VENDOR | 22:30 | vol in percent, strike in % of spot |
-| fxfeed | spot_snapshot | VENDOR | 15:00 London | bid / mid / ask |
+| volfeed | equity_vol_surface, implied_dividends | VENDOR | 15:00 Stockholm | vol in percent, strike in % of spot |
+| fxfeed | spot_snapshot | VENDOR | 15:00 Stockholm | bid / mid / ask |
 
 - Raw schema as built: `as_of_date, value_date, quote_time, source, dataset, ticker, field, tenor, strike, value, unit, currency, ingested_at (UTC), batch_id`. A correction is a second file for the same as-of date with batch suffix `-c01` and a later `ingested_at`
 - Parameter ranges: `config/generator.yaml`, seed 20261128, 2021-11-29 to 2026-11-27. Drawn values go to `data/_generator_truth/params.json`
@@ -427,7 +427,8 @@ Per instrument class (v1 production choice first, alternatives in brackets):
 
 ## B13. Tech stack & project structure
 
-- [ ] Language / libs: Python, numpy, pandas, QuantLib-Python?, scipy, plotly
+- Decided: Python, numpy, pandas, scipy, plotly. No QuantLib: conventions, curves and pricers are written in-house
+- Open choices with background and options: [docs/decisions.md](docs/decisions.md)
 - [ ] Repo layout (`data/`, `src/marketdata`, `src/curves`, `src/models`, `src/pricing`, `src/risk`, `src/dashboard`)
 - [ ] Config: YAML for book, conventions and scenario settings
 

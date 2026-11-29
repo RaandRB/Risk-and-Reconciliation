@@ -74,7 +74,19 @@ td.tex{overflow-x:auto;max-width:0;width:50%}
 td.tex .katex{font-size:1em}
 td code{white-space:normal}
 .checks tbody th{width:18%}
-.checks td.tex{width:46%}
+.checks td.tex{width:30%}
+.checks td.why,.why{color:var(--ink2)}
+.checks td{font-size:.86rem}
+/* step-by-step explainers */
+.explain{grid-column:1/-1;background:var(--sunk);border:1px solid var(--rule);border-radius:10px;padding:4px 20px}
+.explain>summary{cursor:pointer;font-weight:600;font-size:.92rem;padding:12px 0;color:var(--ink)}
+.explain>summary::marker{color:var(--accent)}
+.steps{list-style:none;counter-reset:step;margin:4px 0 16px;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px 26px}
+.steps li{counter-increment:step;position:relative;padding:0 0 0 34px}
+.steps li::before{content:counter(step);position:absolute;left:0;top:1px;width:22px;height:22px;border-radius:50%;background:var(--surface);border:1px solid var(--axis);font-size:.75rem;font-weight:600;display:grid;place-items:center;color:var(--accent)}
+.steps h4{margin:0 0 4px;font-size:.92rem;font-weight:600}
+.steps p{margin:0;font-size:.88rem;line-height:1.55;color:var(--ink)}
+p.why{font-size:.88rem;line-height:1.55;margin:12px 0 0}
 footer{border-top:1px solid var(--rule);padding-top:16px;color:var(--ink2);font-size:.85rem}
 @media (max-width: 900px){
   main{padding:24px 18px 48px}
@@ -84,4 +96,5 @@ footer{border-top:1px solid var(--rule);padding-top:16px;color:var(--ink2);font-
   .block,.mon,.mon.nofig{grid-template-columns:minmax(0,1fr)}
   table{display:block;overflow-x:auto}
   td.tex{max-width:none}
+  .steps{grid-template-columns:1fr}
 }

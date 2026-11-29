@@ -134,7 +134,7 @@ def rates(M: MarketData):
                     series_=[series(c, 100 * (ois(c, "10Y") - ois(c, "2Y")).dropna(), k, 1) for k, c in enumerate(OIS)]))
     b1 = 100 * (M.clean(M.s("swedbankers", "stibor", "STIBOR3M")) - ois("SEK", "3M")).dropna()
     b2 = 100 * (M.clean(M.s("emmi", "euribor", "EURIBOR6M")) - ois("EUR", "6M")).dropna()
-    ch.append(chart("basis", "IBOR over OIS", "Fixing minus the same-tenor OIS rate in basis points. Fixings print at 11:00, swaps at 16:15, so expect some noise.",
+    ch.append(chart("basis", "IBOR over OIS", "Fixing minus the same-tenor OIS rate in basis points. Fixings print at 11:00, swaps are the 15:00 Stockholm snapshot, so expect some noise.",
                     "swedbankers stibor, emmi euribor, rateslink ois_swaps", unit=" bp", zero=True,
                     series_=[series("STIBOR 3M", b1, 0, 1), series("EURIBOR 6M", b2, 1, 1)]))
     gv = []
@@ -273,14 +273,14 @@ def fx(M: MarketData):
     rows = [snap_row(p, mid[p], "fx", "fxfeed", asof=A, nd=4) for p in pairs]
     rows += [snap_row("ECB reference EURSEK", M.clean(M.s("ecb", "fx_reference", "SEK")), "fx", "ecb", asof=A, nd=4),
              snap_row("ECB reference EURUSD", M.clean(M.s("ecb", "fx_reference", "USD")), "fx", "ecb", asof=A, nd=4)]
-    ch = [chart(f"fx-{p}", p, "Mid of the 16:00 London snapshot.", "fxfeed spot_snapshot", series_=[series(p, mid[p], j, 4)]) for j, p in enumerate(pairs)]
+    ch = [chart(f"fx-{p}", p, "Mid of the 15:00 Stockholm snapshot.", "fxfeed spot_snapshot", series_=[series(p, mid[p], j, 4)]) for j, p in enumerate(pairs)]
     ch.append(chart("fx-rv", "Realised vol", "21-day realised vol of daily log changes, annualised.", "fxfeed spot_snapshot", unit="%",
                     series_=[series(p, np.log(mid[p]).diff().rolling(21).std() * np.sqrt(252) * 100, j, 2) for j, p in enumerate(pairs)]))
     tri = (mid["USDSEK"] - mid["EURSEK"] / mid["EURUSD"]).dropna() * 1e4
     ch.append(chart("fx-tri", "USDSEK against the EUR cross", "Quoted USDSEK minus EURSEK ÷ EURUSD, in pips. Should sit near zero.",
                     "fxfeed spot_snapshot", unit=" pips", zero=True, series_=[series("Residual", tri, 0, 2)]))
     ecb = {"EURSEK": M.clean(M.s("ecb", "fx_reference", "SEK")), "EURUSD": M.clean(M.s("ecb", "fx_reference", "USD"))}
-    ch.append(chart("fx-ecb", "Snapshot against the ECB fix", "16:00 London mid relative to the 14:15 CET ECB reference rate, in basis points.",
+    ch.append(chart("fx-ecb", "Snapshot against the ECB fix", "15:00 Stockholm mid relative to the 14:15 CET ECB reference rate, in basis points.",
                     "fxfeed spot_snapshot, ecb fx_reference", unit=" bp", zero=True,
                     series_=[series(p, (1e4 * (mid[p] / ecb[p] - 1)).dropna(), j, 1) for j, p in enumerate(ecb)]))
     return rows, ch

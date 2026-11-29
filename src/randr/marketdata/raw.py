@@ -60,7 +60,10 @@ def outliers(cur: pd.DataFrame, z: float = 12.0) -> pd.DataFrame:
     d1 = g.diff()
     d2 = -g.diff(-1)  # next change
     mad = d1.abs().groupby([cur[c] for c in SERIES], dropna=False).transform("median") * 1.4826
-    # step series (policy rates) have MAD 0: floor at 1bp of level so a fat finger still scores
+    # MAD floor, the largest of: 1.4826*median|change|; 0.2% of the series' median level (a spike must then be at least
+    # 12 x 0.2% = 2.4% of the level, well below the smallest fat finger, ~10%, but above quote noise in quiet series);
+    # and one tick (smallest non-zero move, capped at 1% of level), so step series such as policy rates (MAD 0)
+    # are scored against their rounding tick rather than their step size.
     level = cur.value.abs().groupby([cur[c] for c in SERIES], dropna=False).transform("median")
     nz = d1.abs().where(d1.abs() > 0)
     tick = nz.groupby([cur[c] for c in SERIES], dropna=False).transform("min").fillna(0)

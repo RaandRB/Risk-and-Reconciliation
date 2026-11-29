@@ -20,7 +20,7 @@ Identifiers are deterministic and readable: the same contract gets the same id f
 | [`RATEIDX`](#rateidx) | Interest rate index | reference | 19 | 0 | 0 | rate_fixings | Observed (no model) |
 | [`BOND`](#bond) | Fixed-coupon government bond | cash_bond | 11 | 3 | 0 | bond_eod | Discounting off the govt curve (+ Z-spread) |
 | [`FUT`](#fut) | Listed index future | listed | 9 | 60 | 0 | future_eod | Forward (S e^{(r-q)T}) |
-| [`OPT`](#opt) | Listed index option | listed | 3,226 | 19,140 | 0 | option_eod | Black-Scholes off the SSVI surface (B5) |
+| [`OPT`](#opt) | Listed index option | listed | 2,240 | 15,290 | 0 | option_eod | Black-Scholes off the SSVI surface (B5) |
 | [`IRS`](#irs) | Interest rate swap | otc | 0 | 0 | 0 | marked to model | Multi-curve discounting (B3) |
 | [`BARRIER`](#barrier) | Barrier option | otc | 0 | 0 | 0 | marked to model | Local-stochastic vol MC (B5) |
 | [`VARSWAP`](#varswap) | Variance swap | otc | 0 | 0 | 0 | marked to model | Static replication (B5) |
@@ -34,9 +34,9 @@ OTC types have no instruments until the book registers its trades (`universe.reg
 
 | Product | Exchange | Expiries | Nearest | Furthest | Series | Strikes (min to max) |
 |---|---|---|---|---|---|---|
-| OESX options | Eurex | 10 | 2026-12-18 | 2028-09-15 | 734 | 1800 to 7800 |
-| OMXS30 options | Nasdaq Stockholm | 10 | 2026-12-18 | 2028-09-15 | 1,290 | 1600 to 5950 |
-| SPX options | Cboe | 10 | 2026-12-18 | 2028-09-15 | 1,202 | 2900 to 9300 |
+| OESX options | Eurex | 10 | 2026-12-18 | 2028-09-15 | 524 | 1200 to 5000 |
+| OMXS30 options | Nasdaq Stockholm | 10 | 2026-12-18 | 2028-09-15 | 920 | 1100 to 3800 |
+| SPX options | Cboe | 10 | 2026-12-18 | 2028-09-15 | 796 | 2100 to 6200 |
 | ES futures | CME | 3 | 2026-12-18 | 2027-06-17 | 3 | |
 | FESX futures | Eurex | 3 | 2026-12-18 | 2027-06-18 | 3 | |
 | OMXS30 futures | Nasdaq Stockholm | 3 | 2026-12-18 | 2027-06-18 | 3 | |
@@ -345,22 +345,22 @@ Terms (`terms/CASH.parquet`, after the versioning columns):
 |---|---|---|
 | `bondfeed/bond_reference` | vendor_ticker | 14 |
 | `bondfeed/govt_bond_prices` | vendor_ticker | 14 |
-| `cboe/series_list` | osi | 7,680 |
-| `cboe/spx_settlement` | osi | 7,680 |
+| `cboe/series_list` | osi | 5,926 |
+| `cboe/spx_settlement` | osi | 5,926 |
 | `cme/contract_specs` | exchange_symbol | 23 |
 | `cme/eod_settlement` | exchange_symbol | 23 |
 | `ecb/estr` | vendor_ticker | 1 |
 | `ecb/fx_reference` | vendor_ticker | 2 |
 | `ecb/policy_rates` | vendor_ticker | 3 |
 | `emmi/euribor` | vendor_ticker | 5 |
-| `eurex/daily_settlement` | exchange_symbol | 5,859 |
-| `eurex/series_reference` | exchange_symbol | 5,859 |
+| `eurex/daily_settlement` | exchange_symbol | 4,767 |
+| `eurex/series_reference` | exchange_symbol | 4,767 |
 | `fxfeed/spot_snapshot` | vendor_ticker | 3 |
-| `nasdaqnordic/derivatives_settlement` | exchange_symbol | 8,873 |
+| `nasdaqnordic/derivatives_settlement` | exchange_symbol | 6,883 |
 | `nasdaqnordic/index_close` | vendor_ticker | 1 |
 | `nasdaqnordic/index_dividends` | vendor_ticker | 1 |
-| `nasdaqnordic/instrument_list` | exchange_symbol | 8,873 |
-| `nasdaqnordic/instrument_list` | isin | 8,873 |
+| `nasdaqnordic/instrument_list` | exchange_symbol | 6,883 |
+| `nasdaqnordic/instrument_list` | isin | 6,883 |
 | `nyfed/fed_funds_target` | vendor_ticker | 2 |
 | `nyfed/sofr` | vendor_ticker | 1 |
 | `riksbank/policy_rate` | vendor_ticker | 1 |
@@ -379,7 +379,7 @@ Units are decimal for rates and vols (0.0175 = 1.75 %); prices keep their market
 
 ### option_eod
 
-Exchange settlement of every live listed option, per day until expiry (ages: same contract, shrinking T). (contract marks; key date, instrument_id; `market/option_eod/year=YYYY/part-0.parquet`; 3,858,318 rows, 2021-11-29 to 2026-11-27)
+Exchange settlement of every live listed option, per day until expiry (ages: same contract, shrinking T). (contract marks; key date, instrument_id; `market/option_eod/year=YYYY/part-0.parquet`; 3,034,774 rows, 2021-11-29 to 2026-11-27)
 
 | Column | Type | Unit | Required | Meaning |
 |---|---|---|---|---|
@@ -392,7 +392,7 @@ Exchange settlement of every live listed option, per day until expiry (ages: sam
 
 ### future_eod
 
-Exchange settlement of every live listed future. (contract marks; key date, instrument_id; `market/future_eod/year=YYYY/part-0.parquet`; 11,372 rows, 2021-11-29 to 2026-11-27)
+Exchange settlement of every live listed future. (contract marks; key date, instrument_id; `market/future_eod/year=YYYY/part-0.parquet`; 11,355 rows, 2021-11-29 to 2026-11-27)
 
 | Column | Type | Unit | Required | Meaning |
 |---|---|---|---|---|
@@ -444,7 +444,7 @@ FX quotes: market snapshot (bid/mid/ask) and the ECB reference rate (mid only). 
 
 ### rate_fixings
 
-Policy rates, overnight benchmarks and IBOR fixings per rate index. (contract marks; key date, index_id; `market/rate_fixings.parquet`; 24,052 rows, 2021-11-29 to 2026-11-27)
+Policy rates, overnight benchmarks and IBOR fixings per rate index. (contract marks; key date, index_id; `market/rate_fixings.parquet`; 24,053 rows, 2021-11-29 to 2026-11-27)
 
 | Column | Type | Unit | Required | Meaning |
 |---|---|---|---|---|
@@ -513,20 +513,20 @@ Vendor implied dividend points per index and calendar year. (observable; key dat
 |---|---|---|---|
 | `bondfeed/bond_reference` | 1 | 0 | 3 |
 | `bondfeed/govt_bond_prices` | 1 | 774 | 1 |
-| `cboe/spx_settlement` | 2 | 0 | 246 |
-| `cme/eod_settlement` | 4 | 0 | 4 |
+| `cboe/spx_settlement` | 5 | 0 | 156 |
+| `cme/eod_settlement` | 3 | 0 | 3 |
 | `ecb/aaa_yield_curve` | 2 | 0 | 1 |
 | `ecb/estr` | 3 | 0 | 2 |
 | `ecb/fx_reference` | 2 | 0 | 2 |
 | `ecb/policy_rates` | 2 | 0 | 1 |
 | `emmi/euribor` | 2 | 0 | 3 |
-| `eurex/daily_settlement` | 6 | 0 | 148 |
+| `eurex/daily_settlement` | 3 | 0 | 100 |
 | `fxfeed/spot_snapshot` | 4 | 0 | 1 |
-| `nasdaqnordic/derivatives_settlement` | 9 | 0 | 252 |
+| `nasdaqnordic/derivatives_settlement` | 4 | 0 | 196 |
 | `nasdaqnordic/index_close` | 0 | 0 | 4 |
 | `nasdaqnordic/index_dividends` | 4 | 0 | 0 |
 | `nyfed/fed_funds_target` | 3 | 0 | 4 |
-| `nyfed/sofr` | 1 | 0 | 3 |
+| `nyfed/sofr` | 1 | 0 | 2 |
 | `rateslink/ibor_swaps` | 5 | 720 | 1 |
 | `rateslink/ois_swaps` | 3 | 1,768 | 0 |
 | `riksbank/govt_yields` | 3 | 0 | 1 |
