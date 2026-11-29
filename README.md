@@ -5,6 +5,13 @@ Design: [SPEC.md](SPEC.md). Open choices with background and options: [docs/deci
 
 ## V1
 
+**Exposition standard (every stage).** Each model, fit, check and chart gets a written step-by-step explanation in its report page, in the style of `reports/how_it_works.html`:
+- **Why:** the problem it solves, and what goes wrong without it.
+- **How:** the mechanics in short concrete steps, with every symbol defined where it first appears and with numbers from this data set.
+- **Where it comes from:** the theory, market convention or paper, cited.
+- **How the pieces relate:** say when two quantities are views of the same thing (e.g. spot variance \(v_t\) and the forward variance curve \(\xi_t(\tau)\), with \(\xi_t(0) = v_t\)).
+- **Page = code:** after writing, check every claim and number against the code and data, fix the page, and list the remaining differences. Anything described but not built is marked as V2.
+
 ### Stage 1: Synthetic market and data layer (done)
 
 - [x] Seeded 5-year market (29 Nov 2021 to 27 Nov 2026): 2-factor Bergomi equities with jumps, SSVI surfaces, policy-driven rates with Nelson-Siegel curves, FX, government bonds, dividends
@@ -27,6 +34,7 @@ Design: [SPEC.md](SPEC.md). Open choices with background and options: [docs/deci
 - [ ] VaR / ES, Euler contributions by instrument, type and currency
 - [ ] Backtesting (Kupiec)
 - [ ] Dashboard page
+- [ ] Step-by-step exposition for every part (curves and surfaces done in `reports/curves_and_surfaces.html`), checked against the code
 
 ### Stage 3: NAV reconciliation and P&L explain dashboard
 
@@ -39,6 +47,7 @@ Design: [SPEC.md](SPEC.md). Open choices with background and options: [docs/deci
 - [ ] Model reserve column (SLV vs BS barrier, Bergomi vs √variance strike)
 - [ ] Linked contributions over MTD and the full window
 - [ ] Dashboard page and 2-page write-up
+- [ ] Step-by-step exposition for every part, checked against the code
 
 ## V2
 
