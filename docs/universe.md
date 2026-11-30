@@ -20,7 +20,7 @@ Identifiers are deterministic and readable: the same contract gets the same id f
 | [`RATEIDX`](#rateidx) | Interest rate index | reference | 19 | 0 | 0 | rate_fixings | Observed (no model) |
 | [`BOND`](#bond) | Fixed-coupon government bond | cash_bond | 11 | 3 | 0 | bond_eod | Discounting off the govt curve (+ Z-spread) |
 | [`FUT`](#fut) | Listed index future | listed | 9 | 60 | 0 | future_eod | Forward (S e^{(r-q)T}) |
-| [`OPT`](#opt) | Listed index option | listed | 2,240 | 15,290 | 0 | option_eod | Black-Scholes off the SSVI surface (B5) |
+| [`OPT`](#opt) | Listed index option | listed | 2,240 | 15,290 | 0 | option_eod | Black-Scholes off the generator's vol surface (B5) |
 | [`IRS`](#irs) | Interest rate swap | otc | 0 | 0 | 0 | marked to model | Multi-curve discounting (B3) |
 | [`BARRIER`](#barrier) | Barrier option | otc | 0 | 0 | 0 | marked to model | Local-stochastic vol MC (B5) |
 | [`VARSWAP`](#varswap) | Variance swap | otc | 0 | 0 | 0 | marked to model | Static replication (B5) |
@@ -149,7 +149,7 @@ Terms (`terms/FUT.parquet`, after the versioning columns):
 
 - Identifier: `OPT.<root>.<expiry YYYYMMDD>.<C|P>.<strike>`, e.g. `OPT.OESX.20261218.P.4500`
 - Lifecycle: Expiry listed 3 months (monthly) or 24 months (quarterly) ahead; strikes added as spot moves, never removed; settles at intrinsic on expiry, then status 'expired'.
-- Daily data: `option_eod`; model: Black-Scholes off the SSVI surface (B5)
+- Daily data: `option_eod`; model: Black-Scholes off the generator's vol surface (B5)
 - Created from: `eurex/series_reference`, `cboe/series_list`, `nasdaqnordic/instrument_list`
 
 Terms (`terms/OPT.parquet`, after the versioning columns):
@@ -379,7 +379,7 @@ Units are decimal for rates and vols (0.0175 = 1.75 %); prices keep their market
 
 ### option_eod
 
-Exchange settlement of every live listed option, per day until expiry (ages: same contract, shrinking T). (contract marks; key date, instrument_id; `market/option_eod/year=YYYY/part-0.parquet`; 3,034,774 rows, 2021-11-29 to 2026-11-27)
+Exchange settlement of every live listed option, per day until expiry (ages: same contract, shrinking T). (contract marks; key date, instrument_id; `market/option_eod/year=YYYY/part-0.parquet`; 3,033,850 rows, 2021-11-29 to 2026-11-27)
 
 | Column | Type | Unit | Required | Meaning |
 |---|---|---|---|---|
@@ -392,7 +392,7 @@ Exchange settlement of every live listed option, per day until expiry (ages: sam
 
 ### future_eod
 
-Exchange settlement of every live listed future. (contract marks; key date, instrument_id; `market/future_eod/year=YYYY/part-0.parquet`; 11,355 rows, 2021-11-29 to 2026-11-27)
+Exchange settlement of every live listed future. (contract marks; key date, instrument_id; `market/future_eod/year=YYYY/part-0.parquet`; 11,353 rows, 2021-11-29 to 2026-11-27)
 
 | Column | Type | Unit | Required | Meaning |
 |---|---|---|---|---|
@@ -472,7 +472,7 @@ Constant-maturity curve inputs: par swap rates, govt par yields and zero rates. 
 
 ### vol_surface
 
-Vendor implied vols on a constant-maturity grid (does not age: '1M 100 %' is a new option every day). (observable; key date, underlying_id, tenor, moneyness; `market/vol_surface/year=YYYY/part-0.parquet`; 545,327 rows, 2021-11-29 to 2026-11-27)
+Vendor implied vols on a constant-maturity grid (does not age: '1M 100 %' is a new option every day). (observable; key date, underlying_id, tenor, moneyness; `market/vol_surface/year=YYYY/part-0.parquet`; 545,030 rows, 2021-11-29 to 2026-11-27)
 
 | Column | Type | Unit | Required | Meaning |
 |---|---|---|---|---|
@@ -509,33 +509,33 @@ Vendor implied dividend points per index and calendar year. (observable; key dat
 | `value` | float64 | raw unit |  | Value kept (corrections) or the neighbour (outliers) |
 | `detail` | string |  |  | Explanation |
 
-| Dataset | applied_correction | dropped_holiday_republication | dropped_outlier |
-|---|---|---|---|
-| `bondfeed/bond_reference` | 1 | 0 | 3 |
-| `bondfeed/govt_bond_prices` | 1 | 774 | 1 |
-| `cboe/spx_settlement` | 5 | 0 | 156 |
-| `cme/eod_settlement` | 3 | 0 | 3 |
-| `ecb/aaa_yield_curve` | 2 | 0 | 1 |
-| `ecb/estr` | 3 | 0 | 2 |
-| `ecb/fx_reference` | 2 | 0 | 2 |
-| `ecb/policy_rates` | 2 | 0 | 1 |
-| `emmi/euribor` | 2 | 0 | 3 |
-| `eurex/daily_settlement` | 3 | 0 | 100 |
-| `fxfeed/spot_snapshot` | 4 | 0 | 1 |
-| `nasdaqnordic/derivatives_settlement` | 4 | 0 | 196 |
-| `nasdaqnordic/index_close` | 0 | 0 | 4 |
-| `nasdaqnordic/index_dividends` | 4 | 0 | 0 |
-| `nyfed/fed_funds_target` | 3 | 0 | 4 |
-| `nyfed/sofr` | 1 | 0 | 2 |
-| `rateslink/ibor_swaps` | 5 | 720 | 1 |
-| `rateslink/ois_swaps` | 3 | 1,768 | 0 |
-| `riksbank/govt_yields` | 3 | 0 | 1 |
-| `riksbank/policy_rate` | 3 | 0 | 3 |
-| `spdji/index_close` | 2 | 0 | 4 |
-| `spdji/index_dividends` | 1 | 0 | 0 |
-| `stoxx/index_close` | 3 | 0 | 0 |
-| `stoxx/index_dividends` | 3 | 0 | 0 |
-| `swedbankers/stibor` | 2 | 0 | 1 |
-| `ustreasury/par_yield_curve` | 0 | 0 | 1 |
-| `volfeed/equity_vol_surface` | 4 | 14,976 | 1 |
-| `volfeed/implied_dividends` | 3 | 311 | 1 |
+| Dataset | applied_correction | dropped_holiday_republication | dropped_invalid | dropped_outlier |
+|---|---|---|---|---|
+| `bondfeed/bond_reference` | 1 | 0 | 0 | 3 |
+| `bondfeed/govt_bond_prices` | 1 | 774 | 0 | 1 |
+| `cboe/spx_settlement` | 3 | 0 | 1 | 582 |
+| `cme/eod_settlement` | 5 | 0 | 0 | 2 |
+| `ecb/aaa_yield_curve` | 2 | 0 | 0 | 1 |
+| `ecb/estr` | 3 | 0 | 0 | 2 |
+| `ecb/fx_reference` | 2 | 0 | 0 | 2 |
+| `ecb/policy_rates` | 2 | 0 | 0 | 1 |
+| `emmi/euribor` | 2 | 0 | 0 | 3 |
+| `eurex/daily_settlement` | 1 | 0 | 0 | 353 |
+| `fxfeed/spot_snapshot` | 4 | 0 | 0 | 1 |
+| `nasdaqnordic/derivatives_settlement` | 2 | 0 | 0 | 719 |
+| `nasdaqnordic/index_close` | 0 | 0 | 0 | 4 |
+| `nasdaqnordic/index_dividends` | 4 | 0 | 0 | 0 |
+| `nyfed/fed_funds_target` | 3 | 0 | 0 | 4 |
+| `nyfed/sofr` | 1 | 0 | 0 | 2 |
+| `rateslink/ibor_swaps` | 5 | 720 | 0 | 1 |
+| `rateslink/ois_swaps` | 3 | 1,768 | 0 | 0 |
+| `riksbank/govt_yields` | 3 | 0 | 0 | 1 |
+| `riksbank/policy_rate` | 3 | 0 | 0 | 3 |
+| `spdji/index_close` | 2 | 0 | 0 | 4 |
+| `spdji/index_dividends` | 1 | 0 | 0 | 0 |
+| `stoxx/index_close` | 3 | 0 | 0 | 0 |
+| `stoxx/index_dividends` | 3 | 0 | 0 | 0 |
+| `swedbankers/stibor` | 2 | 0 | 0 | 1 |
+| `ustreasury/par_yield_curve` | 0 | 0 | 0 | 1 |
+| `volfeed/equity_vol_surface` | 4 | 14,976 | 0 | 298 |
+| `volfeed/implied_dividends` | 3 | 311 | 0 | 1 |

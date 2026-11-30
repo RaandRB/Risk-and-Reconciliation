@@ -183,7 +183,7 @@ Every contract the book can hold, or that the market data refers to, has one row
 
 **No scripted events (decided):** there is no artificial crash, hiking cycle or knock-in. The generator's dynamics only have to be *able* to produce realistic extremes (jumps, vol spikes, curve inversion, negative rates, basis blow-outs); whatever happens in the seeded path is what the book lives through. After generation, an event report lists which edge cases actually occurred (largest daily moves, vol peaks, inversions, negative-rate periods, barrier status).
 
-**Parameters (decided):** reasonable values, drawn once from plausible ranges (seeded) rather than hard-coded round numbers. Slow-moving parameters (swap spreads, tenor basis, SSVI skew/curvature, dividend yields, correlations) are themselves time-varying with small noise (mean-reverting jitter), so nothing is perfectly constant. The true parameters are stored separately (see storage) for validation only.
+**Parameters (decided):** reasonable values, drawn once from plausible ranges (seeded) rather than hard-coded round numbers. Slow-moving parameters (swap spreads, tenor basis, dividend yields, correlations) are themselves time-varying with small noise (mean-reverting jitter), so nothing is perfectly constant. The true parameters are stored separately (see storage) for validation only.
 
 ### Generator design
 
@@ -196,7 +196,7 @@ Every contract the book can hold, or that the market data refers to, has one row
 | IBOR par swaps (STIBOR 3M, EURIBOR 6M) and fixings | OIS + tenor basis (≈ 10–30 bp, jittered, jumps with the stress factor); fixing = compounded overnight over the tenor + basis | Basis blow-out |
 | Bond clean prices | PV off the govt curve + small idiosyncratic noise | Small non-zero Z-spread |
 | Equity indices (Euro Stoxx 50, S&P 500, OMXS30) | Correlated log-returns with variance from a 2-factor Bergomi process (negative spot–vol correlation) + Merton jumps with stochastic intensity linked to the variance level; correlations rise with the variance level | Crashes, vol clustering, leverage effect, correlation breakdown, all emerging rather than scripted |
-| Implied vol surfaces | SSVI per index per day: θ(T) from the Bergomi forward variance curve ξ_t(T) + small variance risk premium; ρ, φ depend on the vol level (steeper skew when vol is high) plus jitter | Term-structure inversion, skew steepening; no-arbitrage checked daily |
+| Implied vol surfaces | Per index per day: ATM θ(T) from the Bergomi forward variance curve ξ_t(T) + small variance risk premium; smile shape from raw SPX option quotes (OTM mids, implied vol on the put-call-parity forward, no fit; `config/real_smiles`, built by `scripts/build_smile_library.py`), in ATM standard deviations k/√θ, simulated day i ↔ SPX day i end-aligned (2018-09-26 … 2023-12-29), same shape for all indices | Term-structure inversion, realistic skew and wings, day-to-day shape changes |
 | Vol-of-vol | The generator's Bergomi parameters (drawn once) | Known truth for the calibration test |
 | FX (EURSEK, EURUSD; USDSEK triangulated) | Correlated GBM with stochastic vol + jumps; SEK correlated with equity drawdowns | Sharp SEK moves |
 | Dividends | Continuous dividend yield q per index: the index gives up q·dt of its value every day, published as daily dividend points. Consistent with the F = S·e^{(r−q)T} forward used by the vol grid and listed contracts | Price index grows at μ − q |
@@ -233,9 +233,9 @@ The generator acts as a set of **mock vendor sources** (e.g. "central bank", "ex
 - Raw schema as built: `as_of_date, value_date, quote_time, source, dataset, ticker, field, tenor, strike, value, unit, currency, ingested_at (UTC), batch_id`. A correction is a second file for the same as-of date with batch suffix `-c01` and a later `ingested_at`
 - Parameter ranges: `config/generator.yaml`, seed 20261128, 2021-11-29 to 2026-11-27. Drawn values go to `data/_generator_truth/params.json`
 - Quirk model: Poisson-many missing days, outliers and late corrections per dataset (mean 2 / 2 / 3 over the history), random stale prints (p = 0.0004 per record), holiday republication by VENDOR-calendar feeds. Every injected quirk is listed in `data/_generator_truth/quirk_log.parquet`, so the checks can be tested against it
-- Truth files (validation only): params, latent equity / rates / FX / bond / SSVI states, stress factor, policy meetings, quirk log, `event_report.md`
+- Truth files (validation only): params, latent equity / rates / FX / bond states, ATM vol levels with the SPX shape date (`vol_atm.parquet`), stress factor, policy meetings, quirk log, `event_report.md`
 - Commands: `uv run python scripts/generate_market_data.py` (generate and ingest, once), `uv run python scripts/build_market_dashboard.py` (monitor)
-- What the seeded path produced (from the event report): SX5E 4239 → 3025 with a −49.8 % max drawdown, SPX −30.5 %, OMXS30 −39 %, 18 jump days; SEK policy 0 → 1.75 % (peak 2.5 %), EUR −0.5 → 1.5 % (peak 3 %), USD 0.125 → 3.125 %; 22 days of negative SWESTR and 17 of negative €STR; EUR 2s10s inverted on 407 days; EURSEK between 9.05 and 11.64
+- What the seeded path produced (from the event report): SX5E 4239 → 1923 with a −55.7 % max drawdown, SPX −48.2 %, OMXS30 −42 %, 26 jump days; SEK policy 0 → 0.75 % (range −0.75 to 2 %), EUR −0.5 → 0 % (peak 3.25 %), USD 0.125 → 0.875 % (peak 2.375 %); 152 days of negative SWESTR and 45 of negative €STR; EUR 2s10s OIS inverted on 54 days; EURSEK between 9.04 and 10.61
 
 ### Market data monitor (decided, implemented)
 
@@ -267,7 +267,7 @@ Exchange-listed options and futures are fixed contracts that age, not constant-m
   - Listed on a product grid; a strike is added when it comes within spot × (1 ± h), with h = 0.15 for T ≤ 3M, 0.25 for T ≤ 1Y and 0.40 beyond.
   - Strikes are never delisted before expiry, so a position can always be marked.
 - **Daily settlement:**
-  - Black on the forward, with SSVI total variance at the contract's own remaining T and moneyness, rounded to the exchange tick.
+  - Black on the forward, with the generator's total variance (real-smile shape on the simulated ATM level) at the contract's own remaining T and moneyness, rounded to the exchange tick.
   - On expiry the price is the intrinsic value against the index close.
   - IV is not published below 2 ticks or on expiry day.
 - **Raw settlement datasets** (long quote schema; symbology and units as each exchange publishes them):
@@ -312,26 +312,41 @@ On the current data, every injected fat-finger print is caught. About 98% of the
 ### Open
 
 - [x] Cleaning step raw → canonical (decimal units, canonical ids), reusing the monitor's checks and logging every fix
-- [ ] Generator validation tests against the truth files: SSVI no-arbitrage every day, curve bootstrap reprices all quotes, USDSEK triangulation, Bergomi calibration recovers the drawn params, checks find the quirks in `quirk_log.parquet`
+- [ ] Generator validation tests against the truth files: curve bootstrap reprices all quotes, USDSEK triangulation, Bergomi calibration recovers the drawn params, checks find the quirks in `quirk_log.parquet`
 - [ ] Whether the 250-day scenario window contains a stress period (no forcing, decided): note it in the write-up
+
+### Code architecture (decided A1–A6, 2026-12-01)
+
+- [x] Layout (A1): one package per object: `conventions/`, `curves/`, `forwards/`, `surfaces/`, `market/`; later `pricing/`, `scenarios/`, `risk/`, `explain/`
+- [x] Flow (A2): pure fit functions (`fit_ois(quotes) → Curve`, `fit_svi_jw(quotes, fwd) → Surface`, `surface.grid() → W`); a `Market` for a date is built from a snapshot by calling them; a daily batch writes fitted parameters and the vol grid history to `data/derived/`. Curves and forwards are rebuilt per scenario by the same functions; the vol history is read from storage
+- [x] Snapshot versions (A3): `load_snapshot(t, as_of=None)`, final data by default, point-in-time with `as_of`
+- [x] Storage (A4): one parquet table per object with a date column in `data/derived/` (`ois`, `svi_jw`, `vol_grid`, `vol_scores`, …)
+- [x] Conventions (A5): real market conventions in a conventions module; the generator is updated to price quotes with it, and the data regenerated
+- [x] Explainer constants (A6): example settings (the put's strike and notional, α, τ, quote noise) stay in the page text
 
 ## B3. Curves
 
-- [ ] Curve set: OIS discount curve per currency (EUR, USD, SEK) + projection curves (EURIBOR 6M, STIBOR 3M, SOFR)
-- [ ] Collateral / CSA assumption: discount in the cash flow currency's OIS curve, or in SEK with cross-currency basis (ignored in v1?)
-- [ ] Bootstrap method: sequential vs. global solve
-- [ ] Interpolation: log-linear discount factors, linear zero, monotone convex
-- [ ] Bond discounting: govt curve, or OIS + Z-spread calibrated to market price?
+- [x] Curve set (decided C1, 2026-12-01): OIS per currency, EURIBOR 6M and STIBOR 3M projection curves; USD single-curve (no SOFR projection curve)
+- [x] Collateral (decided C1): each cash flow discounted on its own currency's OIS curve; no cross-currency basis in v1
+- [x] Bootstrap (decided C2): global Newton on all pillars at once
+- [x] Interpolation (decided C3): monotone convex (Hagan-West), continuous positive forwards
+- [x] Turn of year (decided C4): ignored, no jump
+- [x] Bonds (decided C5): OIS + one Z-spread per bond that reprices its dirty price; the spread is the bond's risk factor, shocked from its own history
+- [x] Curve shocks (decided C6): day h's par quote changes in absolute bp, FHS-rescaled, then re-bootstrap; IBOR quotes take the same day, so the basis moves as it did
+- [x] Equity forward (decided C7): discrete dividends from implied dividend points per calendar year with a monthly profile; futures as a check
+- [x] Dividend shock (decided C8): own factor, relative change of the implied points per year, drawn on the same day as spot
 - [ ] Curve day count: v1 uses 1/252; when do we switch to ACT/360, 30/360 per leg?
 - [ ] Library: QuantLib vs. own implementation
 
 ## B4. Vol surfaces
 
-- [ ] Parametrization: SVI / SSVI per expiry, SABR, or interpolated grid
-- [ ] Arbitrage checks: calendar and butterfly (no-arb SSVI?)
-- [ ] Interpolation in time: total variance linear in T
-- [ ] Local vol extraction (Dupire) needed for SLV: requires a smooth, arbitrage-free surface (another reason for SSVI)
-- [ ] Scenario dynamics: how does the surface move under a historical scenario? (ATM shift only, parallel in vol, ATM + skew + term PCA; sticky strike vs. sticky moneyness)
+- [x] Parametrization (decided S1): SVI-JW per expiry (v, ψ, p, c, ṽ), each fitted freely, least squares in vol, warm-started from the previous day; no penalty or constraint beyond the region where JW maps to raw SVI. eSSVI is fitted alongside on the page as a comparison only. (An arbitrage-free B-spline correction on top of SVI-JW, one LP per day, was built and removed on 2026-11-30: it cut the fit error to the quote noise but added a second solver; the grid repair keeps the grids arbitrage-free.)
+- [x] Arbitrage: inside the quotes, Durrleman g(k) and slice crossing are measured on dense strikes and logged per day, not enforced (SVI-JW fails one of them on about a quarter of days, mostly crossings where the quotes themselves cross); outside, controlled reading makes wings and calendar safe; every daily grid and every scenario grid (5×25) is checked on call prices and repaired when it fails, so history and scenarios are arbitrage-free on the grid; both the daily checks and the scenario counts are logged (decided S4, 2026-12-01)
+- [x] Fit inputs (decided S3): vendor grid, vega weights, 1W down-weighted; listed option settles are an out-of-sample check
+- [x] Interpolation and extrapolation: in strike, SVI between the outer quotes, then linear in w with the edge slope capped to [−2, 0] / [0, 2] (Lee); in time, each slice lifted to the running max of earlier slices at the same k, then w linear in T; before the first expiry w ∝ T; past the last, the last forward variance continues (floored at 0)
+- [ ] Local vol extraction (Dupire) needed for SLV: requires a smooth, arbitrage-free surface (SVI-JW slices are linear in T between expiries, so ∂w/∂T jumps at each expiry; smoothing in T is open)
+- [x] Scenario dynamics (decided S2, S5): sticky moneyness. Each day's SVI-JW fit is read onto a grid of `ln w` at 5 tenors (1M, 3M, 6M, 1Y, 2Y) × 25 nodes: 17 core nodes in standardised moneyness `x = ln(K/F) / (0.2 √T)`, `x = -2 … 2` (step 0.25, so the call side where the smile turns up is included), so `k = 0.2 √T x` differs by tenor; plus 4 wing nodes each side, evenly spaced in `k` out to 60% and 140% of forward or to `x = ∓2.5`, whichever is wider (added 2026-11-30: the core alone spans only 89–112% at 1M, so quoted wing strikes took the shock of the outermost node). Factors: the first PCA scores of daily `Δ ln w` that together explain 95% of variance over the lookback, at most 8 (eigenvectors from the lookback; changed 2026-11-30 from "at least 1% each, at most 4", which left about a fifth of the variance in the residual); the residual is not shocked and is charged as an add-on. Scenario grid `W0 · exp(E f)`, no SVI refit. Grids failing the call-price checks (monotone, convex, slope in [−1, 0], above intrinsic at every node, calendar at fixed k) are repaired by the smallest vega-weighted L1 change in call prices (one LP per failing grid), daily history grids before the PCA and scenario grids before pricing (decided M1, 2026-12-01; on 2026-11-30 the repair had been moved to V2, reinstated because the barrier's SLV needs a clean grid in every scenario). V2: a refit of SVI on each scenario grid.
+- [x] Maturities (decided S6): book maturities stay within the 2Y grid
 
 ## B5. Equity / vol models (BS, SLV, Bergomi)
 
@@ -352,7 +367,8 @@ Each model has an instrument that actually needs it (decided):
 - [ ] Bergomi: 2-factor params (vol-of-vol, mean reversions, correlations), ξ₀(t) from the variance swap strip, vol-of-vol calibrated to the synthetic surface history (true generator params known, so calibration can be checked)
 - [ ] Bergomi validation: variance swap strike priced with Bergomi must equal the replication value (ξ₀ consistency); vol swap convexity → 0 as vol-of-vol → 0
 - [ ] Alternative Bergomi instrument: forward-start ATM option (forward smile) instead of, or in addition to, the vol swap?
-- [ ] Recalibration under scenarios: SLV leverage function recalibrated on each shocked surface, or Heston params + leverage kept fixed? Bergomi vol-of-vol kept fixed, ξ₀ shifted?
+- [x] Recalibration under scenarios (decided M1, M2, 2026-12-01): SLV local vol and leverage function recalibrated on each (repaired) scenario grid. Bergomi vol-of-vol held fixed (updated daily from history, not shocked), ξ₀ from the shocked grid
+- [ ] V2 idea: vol-of-vol as its own risk factor (daily change of a rolling estimate); check first whether its daily changes are more than estimation noise
 - [ ] Model reserve on the dashboard: barrier (SLV − closed form BS), vol swap (Bergomi vs. √variance strike)
 
 ## B6. Multivariate / correlation model
@@ -391,6 +407,10 @@ Per instrument class (v1 production choice first, alternatives in brackets):
 - [ ] Risk factors: equity spots, FX spots, curve pillars (per curve, per tenor), vol surface factors (ATM per expiry / SVI params / PCA), Z-spreads, (correlation?)
 - [ ] Shock type per factor: relative (log returns) for spots, FX and vols; absolute (bp) for rates and spreads
 - [ ] Window: last 250 business days; behaviour with missing data on Swedish holidays
+- [x] Vol surface scores: EWMA λ = 0.94 per score, floored at the 25th percentile of its own EWMA path over the lookback; 1000-day lookback; 75% filtered days, 25% the 250-day window with the highest mean 1M ATM vol (unfiltered); weighted 99% VaR/ES. GJR-GARCH(1,1) per score is a V2 check of the filter.
+- [x] One lookback for all factors (decided R1, 2026-12-01): every factor filtered with floored EWMA over the same 1000 days, with the same stress window and 75/25 blend
+- [x] Vol add-on: residual (99% quantile of first-order P&L on the PCA residual), added to ES99
+- [ ] V2 vol add-ons: fit error (|vega| × that day's fit RMSE), short-option minimum (top-up to m × short notional, decision R2)
 - [ ] Shocks applied to today's market (historical simulation), not historical levels
 
 ## B9. Revaluation engine

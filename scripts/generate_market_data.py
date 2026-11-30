@@ -39,11 +39,11 @@ def save_truth(w, quirk_log, out: Path):
     w.fx.rename_axis("date").reset_index().to_parquet(out / "fx.parquet")
     w.bonds.to_parquet(out / "bonds.parquet")
     rows = []
-    for nm, s in w.ssvi.items():
+    for nm, s in w.vol.items():
         for j, ten in enumerate(VOL_TENORS):
-            rows.append(pd.DataFrame(dict(date=w.dates, index=nm, tenor=ten, theta=s["theta"][:, j],
-                                          rho=s["rho"], eta=s["eta"], gamma=s["gamma"])))
-    pd.concat(rows).to_parquet(out / "ssvi.parquet")
+            rows.append(pd.DataFrame(dict(date=w.dates, index=nm, tenor=ten, T=VOL_TENORS[ten], theta=s["theta"][:, j],
+                                          shape_date=w.shapes.real_date)))
+    pd.concat(rows).to_parquet(out / "vol_atm.parquet")   # with config/real_smiles: the true surface (smiles.py)
     pd.DataFrame(dict(date=w.dates, stress=w.stress)).to_parquet(out / "stress.parquet")
     pd.DataFrame(quirk_log).to_parquet(out / "quirk_log.parquet")
     L = listings(w)

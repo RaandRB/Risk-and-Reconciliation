@@ -146,7 +146,7 @@ TYPES: dict[str, ContractType] = {t.code: t for t in [
          Term("tick_size", "float64", "index points", "Minimum price increment")),
         "Expiry listed 3 months (monthly) or 24 months (quarterly) ahead; strikes added as spot moves, never removed; "
         "settles at intrinsic on expiry, then status 'expired'.",
-        "option_eod", "Black-Scholes off the SSVI surface (B5)",
+        "option_eod", "Black-Scholes off the generator's vol surface (B5)",
         ("eurex/series_reference", "cboe/series_list", "nasdaqnordic/instrument_list")),
     # ------------------------------------------------------------------ OTC book trades (registered by the book, B1)
     ContractType(

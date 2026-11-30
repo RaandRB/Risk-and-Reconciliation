@@ -13,7 +13,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from .simulate import CCY_CAL, INDEX_CAL, MONEYNESS, VOL_TENORS, World, ssvi_vol, BONDS
+from .simulate import CCY_CAL, INDEX_CAL, MONEYNESS, VOL_TENORS, World, smile_vol, BONDS
 
 OIS_TENORS = {"1W": 7 / 360, "1M": 1 / 12, "3M": 0.25, "6M": 0.5, "9M": 0.75, "1Y": 1, "18M": 1.5, "2Y": 2,
               "3Y": 3, "4Y": 4, "5Y": 5, "7Y": 7, "10Y": 10, "12Y": 12, "15Y": 15, "20Y": 20, "30Y": 30}
@@ -179,15 +179,15 @@ def b_vol_surface(w):
     rows = []
     rng = np.random.default_rng(7)
     for nm, ccy in (("SX5E", "EUR"), ("SPX", "USD"), ("OMXS30", "SEK")):
-        s = w.ssvi[nm]
+        s = w.vol[nm]
         q = w.params["equity"]["indices"][nm]["div_yield"]
+        n = len(w.dates)
         for j, (ten, T) in enumerate(VOL_TENORS.items()):
             r = w.ois_zero(ccy, [T])[:, 0]
-            theta = s["theta"][:, j]
-            for m in MONEYNESS:
-                k = np.log(m / 100) - (r - q) * T
-                iv = ssvi_vol(theta, s["rho"], s["eta"], s["gamma"], k, T)
-                iv = iv * (1 + rng.normal(0, 0.004, len(iv)))  # quote noise (contributor dispersion)
+            k = np.log(np.array(MONEYNESS) / 100)[None, :] - ((r - q) * T)[:, None]
+            ivs = smile_vol(w, np.arange(n), s["theta"][:, j], k, np.full(n, T))
+            for c, m in enumerate(MONEYNESS):
+                iv = ivs[:, c] * (1 + rng.normal(0, 0.004, n))  # quote noise (contributor dispersion)
                 rows.append(_long(w.dates, nm, "implied_vol", 100 * iv, "vol_pct", ccy, 2, tenor=ten, strike=float(m)))
     return pd.concat(rows)
 

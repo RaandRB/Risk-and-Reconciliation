@@ -20,7 +20,7 @@ import pandas as pd
 from scipy.special import ndtr
 
 from .calendars import Calendars
-from .simulate import VOL_TENORS, World, ns_zero, ssvi_vol
+from .simulate import VOL_TENORS, World, ns_zero, smile_vol
 
 
 @dataclass(frozen=True)
@@ -190,13 +190,13 @@ def settlements(w: World, exchange: str) -> pd.DataFrame:
             for E, g in o.groupby("expiry"):
                 days = w.dates[(w.dates >= g.listed.min()) & (w.dates <= E)]
                 idx, T, r, S, F = _forward_inputs(w, p, days, E)
-                s = w.ssvi[ul]
+                s = w.vol[ul]
                 theta = _theta_at(s["theta"][idx], np.maximum(T, 1e-6))
                 K = g.strike.values[None, :]
                 live = days.values[:, None] >= g.listed.values[None, :]
                 Tm = np.maximum(T, 1e-6)[:, None]
                 k = np.log(K / F[:, None])
-                iv = ssvi_vol(theta[:, None], s["rho"][idx][:, None], s["eta"][idx][:, None], s["gamma"], k, Tm)
+                iv = smile_vol(w, idx, theta, k, Tm[:, 0])
                 iv = iv * (1 + rng.normal(0, 0.0015, iv.shape))
                 sd = iv * np.sqrt(Tm)
                 d1 = (np.log(F[:, None] / K) + 0.5 * sd ** 2) / sd

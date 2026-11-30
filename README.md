@@ -1,7 +1,7 @@
 # Risk and Reconciliation
 
 A multi-asset book (EUR, USD, SEK) on a fully synthetic market: full revaluation, risk, and NAV reconciliation.
-Design: [SPEC.md](SPEC.md). Open choices with background and options: [docs/decisions.md](docs/decisions.md).
+Design: [SPEC.md](SPEC.md). Open choices: the decisions board `reports/decisions.html` (source `docs/decisions.yaml`, Stage 2 curves and surfaces so far); the rest still in [docs/decisions.md](docs/decisions.md).
 
 ## V1
 
@@ -14,7 +14,7 @@ Design: [SPEC.md](SPEC.md). Open choices with background and options: [docs/deci
 
 ### Stage 1: Synthetic market and data layer (done)
 
-- [x] Seeded 5-year market (29 Nov 2021 to 27 Nov 2026): 2-factor Bergomi equities with jumps, SSVI surfaces, policy-driven rates with Nelson-Siegel curves, FX, government bonds, dividends
+- [x] Seeded 5-year market (29 Nov 2021 to 27 Nov 2026): 2-factor Bergomi equities with jumps, implied vol surfaces with real SPX smile shapes, policy-driven rates with Nelson-Siegel curves, FX, government bonds, dividends
 - [x] Listed options and futures that age to expiry and settle at intrinsic
 - [x] 14 mock vendors and 4 exchanges writing raw parquet, with injected quirks (missing days, fat fingers, late corrections, stale prints, holiday republication)
 - [x] Canonical layer: contract universe (ids, SCD2 terms, xref), cleaned market tables, fix log
@@ -25,7 +25,7 @@ Design: [SPEC.md](SPEC.md). Open choices with background and options: [docs/deci
 ### Stage 2: Risk dashboard
 
 - [ ] Curve fitting: OIS discount and IBOR projection curves per currency
-- [ ] Surface fitting: eSSVI per index and day, butterfly and calendar checks, Lee-consistent wings
+- [ ] Surface fitting: SVI-JW per index and day, interpolated and extrapolated in T, butterfly, wing and calendar checks (logged; failing daily and scenario grids repaired by the smallest vega-weighted change in call prices)
 - [ ] Pricers: bonds, IRS, BS vanillas, SLV barrier, Bergomi vol swap, variance swap, basket
 - [ ] Full revaluation engine: P&L matrix [scenario × instrument]
 - [ ] Volatility filtering and fitting: EWMA / GARCH per risk factor, standardised residuals
@@ -56,16 +56,20 @@ Design: [SPEC.md](SPEC.md). Open choices with background and options: [docs/deci
 - [ ] Bond Z-spreads over OIS per bond (today: government-minus-OIS gap per maturity)
 - [ ] OIS front end on central bank meeting dates (needs a generator change)
 - [ ] GARCH filtering as a full alternative to EWMA; PCA-based curve shocks
+- [ ] Vol surface scores: GJR-GARCH(1,1) per PCA score as a check against the floored EWMA filter
+- [ ] Vol charge add-ons beyond the residual: fit error (|vega| × fit RMSE) and a short-option minimum (decision R2)
 
 ## Run
 
 ```sh
 uv sync
+uv run python scripts/build_smile_library.py <dir>  # config/real_smiles (one-off; <dir>: raw end-of-day SPX option chains + parity forwards)
 uv run python scripts/generate_market_data.py      # data/raw + data/_generator_truth (seeded)
 uv run python scripts/build_canonical.py           # data/canonical + docs/universe.md
 uv run python scripts/build_market_dashboard.py    # reports/market_data.html
 uv run python scripts/build_writeup.py             # reports/how_it_works.html
 uv run python scripts/build_curves_surfaces.py     # reports/curves_and_surfaces.html
+uv run python scripts/build_decisions.py           # reports/decisions.html (open decisions board, from docs/decisions.yaml)
 uv run pytest
 ```
 

@@ -1,7 +1,8 @@
 """Latent 'true world' simulation.
 
 Everything the mock vendors quote is a deterministic function of this state:
-equity spot + 2-factor Bergomi variance (+ jumps), SSVI implied-vol parameters,
+equity spot + 2-factor Bergomi variance (+ jumps), implied vol surfaces (ATM level from the variance,
+smile shape from real SPX smiles, see smiles.py),
 policy rates / overnight rates / Nelson-Siegel OIS curves / swap spreads / IBOR basis,
 FX spot and government bond prices. The state is saved to data/_generator_truth/.
 """
@@ -12,6 +13,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
+
+from .smiles import SmileShapes
 
 DT = 1.0 / 252.0
 CCYS = ["SEK", "EUR", "USD"]
@@ -87,7 +90,8 @@ class World:
     equity: dict = field(default_factory=dict)       # index -> DataFrame(spot, var, x1, x2, div_points, jump)
     eq_const: dict = field(default_factory=dict)     # Bergomi constants per index
     stress: np.ndarray | None = None
-    ssvi: dict = field(default_factory=dict)         # index -> dict(theta (n x tenors), rho, eta, gamma)
+    vol: dict = field(default_factory=dict)          # index -> dict(theta (n x tenors) ATM total variance, tenors)
+    shapes: SmileShapes | None = None                # real smile shapes, one per day
     rates: dict = field(default_factory=dict)        # ccy -> DataFrame
     meetings: dict = field(default_factory=dict)     # ccy -> DataFrame(announce, effective, change)
     spread_nodes: dict = field(default_factory=dict)  # ccy -> (tenors, n x k array)
@@ -295,7 +299,7 @@ def simulate(p: dict, cal, rng: np.random.Generator) -> World:
             mult = 1 + (r["basis_stress_mult"] - 1) * stress
             w.basis_nodes[ccy] = (tn, np.maximum(base[None, :] * mult[:, None] + noise, 1.0))
 
-    # ------------------------------------------------------------------ vol surfaces (SSVI)
+    # ------------------------------------------------------------------ vol surfaces (ATM level + real smile shape)
     vs = p["vol_surface"]
     taus = np.array(list(VOL_TENORS.values()))
     ugrid = np.linspace(0, taus.max(), 400)
@@ -303,12 +307,9 @@ def simulate(p: dict, cal, rng: np.random.Generator) -> World:
         xi = w.fwd_variance(nm, ugrid)  # n x u
         cum = np.concatenate([np.zeros((n, 1)), np.cumsum(0.5 * (xi[:, 1:] + xi[:, :-1]) * np.diff(ugrid), axis=1)], axis=1)
         theta = np.stack([np.interp(taus, ugrid, cum[t]) for t in range(n)]) * vs["vrp"]
-        rn = np.zeros(n); zr = rng.standard_normal(n)
-        for t in range(1, n):
-            rn[t] = _ou_step(rn[t - 1], 10.0, 0.08, zr[t])
-        rho = np.clip(vs["rho0"] + vs["rho_stress_slope"] * stress + rn, -0.95, -0.15)
-        eta = np.minimum(vs["eta"], 1.98 / (1 + np.abs(rho)))
-        w.ssvi[nm] = dict(theta=theta, rho=rho, eta=eta, gamma=vs["gamma"], tenors=list(VOL_TENORS))
+        w.vol[nm] = dict(theta=theta, tenors=list(VOL_TENORS))
+        rng.standard_normal(n)  # the retired SSVI skew jitter: still drawn so FX, bonds and quirks keep their seeded path
+    w.shapes = SmileShapes(n)
 
     # ------------------------------------------------------------------ FX
     f = p["fx"]
@@ -378,8 +379,7 @@ def _bond_prices(w: World, rng) -> pd.DataFrame:
     return pd.concat(out, ignore_index=True)
 
 
-def ssvi_vol(theta, rho, eta, gamma, k, T):
-    """SSVI implied vol; theta (..), rho (..), k log-moneyness (..)."""
-    phi = eta / (theta ** gamma * (1 + theta) ** (1 - gamma))
-    wv = 0.5 * theta * (1 + rho * phi * k + np.sqrt((phi * k + rho) ** 2 + 1 - rho ** 2))
-    return np.sqrt(wv / T)
+def smile_vol(w: World, days, theta, k, T):
+    """True implied vol on each day: days (n,) day indices, theta (n,) ATM total variance at expiry T (n,),
+    k (n, m) log forward-moneyness -> (n, m)."""
+    return np.stack([w.shapes.vol(int(i), float(th), float(t), kk) for i, th, t, kk in zip(days, theta, T, k)])

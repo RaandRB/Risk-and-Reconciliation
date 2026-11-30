@@ -25,11 +25,10 @@ equity:
     OMXS30: {start: [2250, 2450], median_vol: [0.16, 0.20], nu: [0.9, 1.3], erp: [0.03, 0.06], div_yield: [0.032, 0.040]}
 
 vol_surface:
-  vrp: [1.05, 1.25]          # implied variance / expected variance
-  rho0: [-0.75, -0.55]       # SSVI skew in calm markets
-  rho_stress_slope: [-0.25, -0.10]
-  eta: [0.9, 1.5]            # SSVI power-law phi parameter (capped for no-arbitrage)
-  gamma: [0.35, 0.50]
+  vrp: [1.05, 1.25]          # implied variance / expected variance (ATM level)
+  # The smile shape comes from real SPX smiles (config/real_smiles, see src/randr/marketdata/smiles.py). The SSVI shape
+  # ranges below are no longer used, but still drawn so every parameter after them keeps its seeded value.
+  unused_ssvi: {rho0: [-0.75, -0.55], rho_stress_slope: [-0.25, -0.10], eta: [0.9, 1.5], gamma: [0.35, 0.50]}
 
 rates:
   macro_kappa: [0.3, 0.6]    # mean reversion of the macro factor (1/yr)

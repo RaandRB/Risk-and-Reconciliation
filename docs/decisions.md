@@ -1,5 +1,7 @@
 # Open decisions for V1
 
+> Moving to the decisions board: the Stage 2 curves and surfaces choices (D1.1, D1.2, D1.4 to D1.11, D2.1 to D2.3, §5, §6) are now cards in `docs/decisions.yaml`, rendered by `scripts/build_decisions.py` into `reports/decisions.html`. The rest moves over stage by stage, and this file goes away when it is empty.
+
 Each entry: what the question is, the options, and a recommendation. "Data" notes what the canonical layer already gives.
 Decided items move into [SPEC.md](../SPEC.md). Stage numbers refer to the V1 checklist in the [README](../README.md).
 
