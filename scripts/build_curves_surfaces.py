@@ -3,8 +3,8 @@
     uv run python scripts/build_curves_surfaces.py               # reuses data/_cache/curves_figures.pkl when only text changed
     uv run python scripts/build_curves_surfaces.py --recompute   # force the full computation (about 8 minutes)
 
-Figures are computed here from data/canonical (illustrative fits with the generator's simplified conventions),
-not by the production fitting code. Formulas are TeX, rendered by KaTeX. Styles: writeup.css + curves.css.
+The models (curve bootstrap, SVI-JW, vol grid and repair, EWMA/PCA/VaR) live in src/randr/{curves,surfaces,scenarios,risk}/
+and are tested in tests/; this script reads data/canonical, runs them and writes the page. Formulas are TeX, rendered by KaTeX. Styles: writeup.css + curves.css.
 """
 from __future__ import annotations
 
@@ -20,14 +20,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pyarrow.dataset as pads
-from scipy import sparse
-from scipy.interpolate import CubicSpline, PchipInterpolator
-from scipy.optimize import brentq, least_squares, linprog
-from scipy.stats import norm
 
 import build_writeup as bw
 from randr.marketdata.simulate import ns_zero
 from randr.marketdata.smiles import SmileShapes
+from randr.curves.bootstrap import Curve, bootstrap, bootstrap_proj, pay_times
+from randr.surfaces.essvi import essvi_w, fit_essvi
+from randr.surfaces.svi import call_n, density_slice, fit_svi_jw, quote_arb, svi_slice, svi_w
+from randr.surfaces.grid import GA, GB, GKM, GT, GX, I0, NK, NWING, WHI, WLO, WX, grid_ok, lp_repair
+from randr.risk.measures import var_es
+from randr.scenarios.fhs import BLEND, FLOOR_Q, LAM, LOOK, NPC_MAX, RW, STRESS_W, VAR_TARGET, ewma_sigma, n_components, pca
 
 CANON, TRUTH = Path("data/canonical"), Path("data/_generator_truth")
 MK = CANON / "market"
@@ -140,88 +142,11 @@ def panel(curve):
     return CQ[CQ.curve_id == curve].pivot_table(index="date", columns="tenor_years", values="value").sort_index()
 
 
-# ------------------------------------------------------------------ curves (generator conventions: annual fixed leg, simple < 1Y)
-class Curve:
-    def __init__(self, t, z, method):
-        self.t, self.z, self.m = np.asarray(t, float), np.asarray(z, float), method
-        if method == "spline":
-            self.cs = CubicSpline(self.t, self.z, bc_type="natural")
-
-    def zero(self, x):
-        x = np.atleast_1d(np.asarray(x, float))
-        if self.m == "flat":   # log-linear discount factors = piecewise flat forwards
-            y = np.interp(x, np.r_[0.0, self.t], np.r_[0.0, self.z * self.t])
-            return y / np.maximum(x, 1e-12)
-        return np.where(x < self.t[0], self.z[0], np.where(x > self.t[-1], self.z[-1], self.cs(np.clip(x, self.t[0], self.t[-1]))))
-
-    def df(self, x):
-        x = np.atleast_1d(np.asarray(x, float))
-        return np.exp(-self.zero(x) * x)
-
-    def fwd(self, x, h=1e-4):
-        x = np.asarray(x, float)
-        return -(np.log(self.df(x + h)) - np.log(self.df(x - h))) / (2 * h)
-
-    def simple_fwd(self, x, tau):
-        x = np.asarray(x, float)
-        return (self.df(x) / self.df(x + tau) - 1) / tau
-
-
-def pay_times(t):
-    pay = np.arange(1, int(round(t)) + 1, dtype=float)
-    f = t % 1
-    return np.r_[f, pay[:-1] + f] if f else pay
-
-
-def par_ois(c, t):
-    if t < 1:
-        return (1 / c.df(t)[0] - 1) / t
-    p = pay_times(t)
-    return (1 - c.df(p)[-1]) / (c.df(p) * np.diff(np.r_[0.0, p])).sum()
-
-
-def par_ibor(proj, disc, t, tau):
-    p = pay_times(t)
-    fl = np.arange(tau, t + 1e-9, tau)
-    L = (proj.df(fl - tau) / proj.df(fl) - 1) / tau
-    return (tau * L * disc.df(fl)).sum() / (disc.df(p) * np.diff(np.r_[0.0, p])).sum()
-
-
-def bootstrap(t, q, method):
-    sol = least_squares(lambda z: np.array([par_ois(Curve(t, z, method), x) for x in t]) - q, q.copy(), xtol=1e-15, ftol=1e-15, gtol=1e-15)
-    return Curve(t, sol.x, method), float(np.abs(sol.fun).max())
-
-
-def bootstrap_proj(t, q, disc, tau, method="spline"):
-    sol = least_squares(lambda z: np.array([par_ibor(Curve(t, z, method), disc, x, tau) for x in t]) - q, q.copy(), xtol=1e-15, ftol=1e-15, gtol=1e-15)
-    return Curve(t, sol.x, method), float(np.abs(sol.fun).max())
-
-
 def truth_curve(ccy, date=T0):
     r = pd.read_parquet(TRUTH / "rates.parquet")
     r = r[(r.ccy == ccy) & (pd.to_datetime(r.date) == date)].iloc[0]
     lam = PARAMS["rates"]["ccy"][ccy]["ns_lambda"]
     return lambda x: ns_zero(np.asarray(x, float)[None, :], np.array([[r.b0]]), np.array([[r.b1]]), np.array([[r.b2]]), lam)[0]
-
-
-LAM, RW = 0.94, 250                                 # EWMA decay; rate and equity scenario window in days
-
-
-def ewma_sigma(dx, lam=LAM, warm=60):
-    """Forecast sigma for each day (uses changes up to the day before) and the forecast for tomorrow."""
-    dx = np.asarray(dx, float)
-    s2 = np.empty(len(dx) + 1)
-    s2[0] = np.nanmean(dx[:warm] ** 2)
-    for i, d in enumerate(dx):
-        s2[i + 1] = lam * s2[i] + (1 - lam) * (d * d if np.isfinite(d) else s2[i])
-    return np.sqrt(s2[:-1]), np.sqrt(s2[-1])
-
-
-def pca(X):
-    X = X - X.mean(0)
-    val, vec = np.linalg.eigh(np.cov(X, rowvar=False))
-    o = np.argsort(val)[::-1]
-    return val[o] / val.sum(), vec[:, o]
 
 
 # ------------------------------------------------------------------ equity forward and dividends
@@ -262,241 +187,11 @@ def third_friday(y, m):
     return d + pd.Timedelta(days=(4 - d.weekday()) % 7 + 14)
 
 
-# ------------------------------------------------------------------ eSSVI
-def essvi_w(k, theta, rho, eta, gamma):
-    phi = eta / (theta ** gamma * (1 + theta) ** (1 - gamma))
-    return 0.5 * theta * (1 + rho * phi * k + np.sqrt((phi * k + rho) ** 2 + 1 - rho ** 2))
-
-
-def fit_essvi(grid):
-    """grid: columns T, k, iv. Per-slice theta_j and rho_j, shared eta and gamma (power-law phi)."""
-    Ts = np.sort(grid["T"].unique())
-    j = np.searchsorted(Ts, grid["T"].values)
-    k, iv, Tv = grid.k.values, grid.iv.values, grid["T"].values
-    wt = np.where(Tv < 0.05, 0.3, 1.0)
-    atm = grid.assign(a=np.abs(grid.k)).sort_values("a").groupby("T").iv.first().reindex(Ts).values
-    n = len(Ts)
-    x0 = np.r_[atm ** 2 * Ts, np.full(n, -0.6), 1.0, 0.4]
-    lo = np.r_[np.full(n, 1e-6), np.full(n, -0.999), 1e-3, 0.01]
-    hi = np.r_[np.full(n, 5.0), np.full(n, 0.999), 10.0, 0.99]
-
-    def res(x):
-        th, rh, eta, gam = x[:n], x[n:2 * n], x[2 * n], x[2 * n + 1]
-        w = essvi_w(k, th[j], rh[j], eta, gam)
-        return wt * (np.sqrt(np.maximum(w, 1e-12) / Tv) - iv)
-
-    sol = least_squares(res, x0, bounds=(lo, hi), xtol=1e-12, ftol=1e-12)
-    x = sol.x
-    p = dict(T=Ts, theta=x[:n], rho=x[n:2 * n], eta=x[2 * n], gamma=x[2 * n + 1])
-    p["rmse_bp"] = float(np.sqrt(np.mean((res(x) / wt) ** 2)) * 1e4)
-    phi = p["eta"] / (p["theta"] ** p["gamma"] * (1 + p["theta"]) ** (1 - p["gamma"]))
-    p["but1"] = float((p["theta"] * phi * (1 + np.abs(p["rho"]))).max())
-    p["but2"] = float((p["theta"] * phi ** 2 * (1 + np.abs(p["rho"]))).max())
-    kk = np.linspace(-1.5, 1.0, 251)
-    W = np.array([essvi_w(kk, th, rh, p["eta"], p["gamma"]) for th, rh in zip(p["theta"], p["rho"])])
-    p["calendar_ok"] = bool((np.diff(W, axis=0) >= -1e-12).all())
-    p["g_min"] = float(min(g_func(kk, th, rh, p["eta"], p["gamma"]).min() for th, rh in zip(p["theta"], p["rho"])))
-    return p
-
-
-def g_func(k, th, rh, eta, gam, h=1e-4):
-    w = essvi_w(k, th, rh, eta, gam)
-    w1 = (essvi_w(k + h, th, rh, eta, gam) - essvi_w(k - h, th, rh, eta, gam)) / (2 * h)
-    w2 = (essvi_w(k + h, th, rh, eta, gam) - 2 * w + essvi_w(k - h, th, rh, eta, gam)) / h ** 2
-    return (1 - k * w1 / (2 * w)) ** 2 - w1 ** 2 / 4 * (1 / w + 0.25) + w2 / 2
-
-
-def density(k, th, rh, eta, gam):
-    w = essvi_w(k, th, rh, eta, gam)
-    dm = -k / np.sqrt(w) - np.sqrt(w) / 2
-    return g_func(k, th, rh, eta, gam) / np.sqrt(2 * np.pi * w) * np.exp(-dm ** 2 / 2)
-
-
-# ------------------------------------------------------------------ SVI-JW
-def svi_raw(k, a, b, rho, m, sig):
-    return a + b * (rho * (k - m) + np.sqrt((k - m) ** 2 + sig ** 2))
-
-
-def jw_to_raw(t, v, psi, p, c, vt):
-    """Gatheral and Jacquier (2014), Lemma 3.2: SVI-JW (v, psi, p, c, v~) at expiry t to raw (a, b, rho, m, sigma)."""
-    w = v * t
-    sw = np.sqrt(w)
-    b = sw * (c + p) / 2
-    rho = 1 - p * sw / b
-    beta = rho - 2 * psi * sw / b
-    alpha = np.sign(beta) * np.sqrt(1 / beta ** 2 - 1)
-    m = (v - vt) * t / (b * (-rho + np.sign(alpha) * np.sqrt(1 + alpha ** 2) - alpha * np.sqrt(1 - rho ** 2)))
-    sig = alpha * m
-    a = vt * t - b * sig * np.sqrt(1 - rho ** 2)
-    return a, b, rho, m, sig
-
-
-def raw_to_jw(t, a, b, rho, m, sig):
-    w = a + b * (-rho * m + np.sqrt(m ** 2 + sig ** 2))
-    sw = np.sqrt(w)
-    return (w / t, b / (2 * sw) * (-m / np.sqrt(m ** 2 + sig ** 2) + rho), b * (1 - rho) / sw, b * (1 + rho) / sw,
-            (a + b * sig * np.sqrt(1 - rho ** 2)) / t)
-
-
-def svi_g(k, a, b, rho, m, sig):
-    """Durrleman's g(k); g >= 0 everywhere means no butterfly arbitrage in the slice."""
-    x = k - m
-    r = np.sqrt(x ** 2 + sig ** 2)
-    w, w1, w2 = a + b * (rho * x + r), b * (rho + x / r), b * sig ** 2 / r ** 3
-    return (1 - k * w1 / (2 * w)) ** 2 - w1 ** 2 / 4 * (1 / w + 0.25) + w2 / 2
-
-
-KCAL = np.linspace(-1.5, 1.0, 251)
-
-
-def fit_svi_jw(grid, x0=None):
-    """grid: columns T, k, iv. One free SVI-JW slice per expiry, least squares in vol, nothing tying slices together.
-    Coordinates (v, u, p, c, r): psi = -p/2 + u (c + p)/2 and v~ = r v. The bounds only keep the map back to raw SVI defined."""
-    Ts = np.sort(grid["T"].unique())
-    out = dict(T=Ts, raw=[], jw=[], x=[], rmse_slice=[], kq=[])
-    sq = []
-    for j, t in enumerate(Ts):
-        gg = grid[np.isclose(grid["T"], t)]
-        k, iv = gg.k.values, gg.iv.values
-        to_raw = lambda x: jw_to_raw(t, x[0], -x[2] / 2 + x[1] * (x[2] + x[3]) / 2, x[2], x[3], x[4] * x[0])
-        res = lambda x: np.sqrt(np.maximum(svi_raw(k, *to_raw(x)), 1e-12) / t) - iv
-        atm = iv[np.argmin(np.abs(k))]
-        starts = [x0[j]] if x0 is not None else []
-        starts += [np.array([atm ** 2, 0.3, 1.0, 0.3, 0.8]), np.array([atm ** 2, 0.15, 2.0, 0.5, 0.6])]
-        best = None
-        for s0 in starts:
-            sol = least_squares(res, np.clip(s0, [1e-4, 1e-3, 1e-4, 1e-4, 1e-3], [9.0, 0.999, 50.0, 50.0, 0.999]),
-                                bounds=([1e-5, 1e-4, 1e-5, 1e-5, 1e-4], [10.0, 0.9999, 100.0, 100.0, 0.9999]), xtol=1e-12, ftol=1e-12)
-            if best is None or sol.cost < best.cost:
-                best = sol
-            if x0 is not None and np.sqrt(2 * best.cost / len(k)) < 3e-3:
-                break
-        x = best.x
-        raw = to_raw(x)
-        out["x"].append(x); out["raw"].append(raw); out["jw"].append(raw_to_jw(t, *raw)); out["kq"].append((float(k.min()), float(k.max())))
-        r = res(x)
-        sq.append(r ** 2); out["rmse_slice"].append(float(np.sqrt(np.mean(r ** 2)) * 1e4))
-    out["rmse_bp"] = float(np.sqrt(np.mean(np.concatenate(sq))) * 1e4)
-    # checks on the raw slices, inside the quoted strikes: density, and slices crossing (calendar) where both are quoted
-    out["g_min"] = float(min(svi_g(np.linspace(*q, 101), *r).min() for r, q in zip(out["raw"], out["kq"])))
-    gaps = []
-    for j in range(len(Ts) - 1):
-        kk = np.linspace(max(out["kq"][j][0], out["kq"][j + 1][0]), min(out["kq"][j][1], out["kq"][j + 1][1]), 101)
-        gaps.append(float((svi_raw(kk, *out["raw"][j + 1]) - svi_raw(kk, *out["raw"][j])).min()))
-    out["cal_gap"] = min(gaps)
-    out["n_cross"] = int(sum(gp < -1e-8 for gp in gaps))
-    out["calendar_ok"] = out["n_cross"] == 0
-    out["wing_max"] = float(max(r[1] * (1 + abs(r[2])) for r in out["raw"]))       # raw SVI asymptotic slope; extrapolation caps it at 2
-    return out
-
-
-def _w_in(fit, j, k):
-    """Slice j inside its quoted strikes: the fitted SVI."""
-    return svi_raw(k, *fit["raw"][j])
-
-
-def svi_slice(fit, j, k):
-    """Slice j read with controlled extrapolation in k: SVI inside the quoted strikes; outside, straight on in total
-    variance from the last quoted strike with that strike's slope, capped to [-2, 0] on the put side and [0, 2] on the call side (Lee)."""
-    k0, k1 = fit["kq"][j]
-    k = np.asarray(k, float)
-    h = 1e-5
-    sl = lambda kx: (_w_in(fit, j, kx + h) - _w_in(fit, j, kx - h)) / (2 * h)
-    w = _w_in(fit, j, np.clip(k, k0, k1))
-    w = np.where(k < k0, w + np.clip(sl(k0), -2, 0) * (k - k0), w)
-    w = np.where(k > k1, w + np.clip(sl(k1), 0, 2) * (k - k1), w)
-    return w
-
-
-def svi_w(fit, k, T):
-    """Total variance at any (k, T). In k: svi_slice. In T, at fixed k: each slice is first lifted to the running maximum of the
-    slices before it (no calendar arbitrage between slices), then linear in total variance between slices, proportional to T
-    before the first slice, and the last forward variance (floored at 0) carried on after the last."""
-    Ts = fit["T"]
-    k, T = np.broadcast_arrays(np.asarray(k, float), np.asarray(T, float))
-    Wk = np.maximum.accumulate(np.array([svi_slice(fit, j, k) for j in range(len(Ts))]), axis=0)
-    out = np.empty(k.shape)
-    lo = T <= Ts[0]
-    hi = T >= Ts[-1]
-    mid = ~lo & ~hi
-    out[lo] = (Wk[0] * T / Ts[0])[lo]
-    slope = (Wk[-1] - Wk[-2]) / (Ts[-1] - Ts[-2])
-    out[hi] = (Wk[-1] + np.maximum(slope, 0) * (T - Ts[-1]))[hi]
-    j = np.clip(np.searchsorted(Ts, T) - 1, 0, len(Ts) - 2)
-    a = (T - Ts[j]) / (Ts[j + 1] - Ts[j])
-    ii = np.indices(k.shape)
-    w_int = (1 - a) * Wk[(j,) + tuple(ii)] + a * Wk[(j + 1,) + tuple(ii)]
-    out[mid] = w_int[mid]
-    return out
-
-
-def slice_g(fit, j, k, h=1e-4):
-    """Durrleman's g(k) of the slice as read, by finite differences."""
-    w, wp, wm = svi_slice(fit, j, k), svi_slice(fit, j, k + h), svi_slice(fit, j, k - h)
-    w1, w2 = (wp - wm) / (2 * h), (wp - 2 * w + wm) / h ** 2
-    return (1 - k * w1 / (2 * w)) ** 2 - w1 ** 2 / 4 * (1 / w + 0.25) + w2 / 2
-
-
-def density_slice(fit, j, k):
-    w = svi_slice(fit, j, k)
-    dm = -k / np.sqrt(w) - np.sqrt(w) / 2
-    return slice_g(fit, j, k) / np.sqrt(2 * np.pi * w) * np.exp(-dm ** 2 / 2)
-
-
-def w_from_call(k, c):
-    """Total variance from an undiscounted call on a forward of 1 (bisection, vectorised)."""
-    lo, hi = np.full(np.shape(k), 1e-10), np.full(np.shape(k), 25.0)
-    for _ in range(80):
-        m = 0.5 * (lo + hi)
-        up = call_n(k, m) < c
-        lo, hi = np.where(up, m, lo), np.where(up, hi, m)
-    return 0.5 * (lo + hi)
-
-
-def quote_arb(grid):
-    """Arbitrage in the quotes themselves: (calendar, butterfly). Calendar: a quote's total variance above the next expiry's, read linearly
-    between that expiry's quotes at the same k. Butterfly: quoted call prices (forward units) not convex in strike."""
-    from scipy.stats import norm
-    Ts = np.sort(grid["T"].unique())
-    sl = [grid[np.isclose(grid["T"], t)].sort_values("k") for t in Ts]
-    cal = conv = False
-    for j, (t, a) in enumerate(zip(Ts, sl)):
-        k, w = a.k.values, a.iv.values ** 2 * t
-        if j + 1 < len(Ts):
-            b = sl[j + 1]
-            inr = (k >= b.k.min()) & (k <= b.k.max())
-            cal |= bool((inr & (np.interp(k, b.k.values, b.iv.values ** 2 * Ts[j + 1]) < w)).any())
-        d1 = -k / np.sqrt(w) + np.sqrt(w) / 2
-        c = norm.cdf(d1) - np.exp(k) * norm.cdf(d1 - np.sqrt(w))
-        conv |= bool((np.diff(np.diff(c) / np.diff(np.exp(k))) < -1e-12).any())
-    return cal, conv
-
-
 # ------------------------------------------------------------------ figures
 # ------------------------------------------------------------------ vol scenarios: sticky-moneyness grid, PCA scores, FHS (EWMA)
 
-GT = np.array([1 / 12, 0.25, 0.5, 1.0, 2.0])      # grid tenors
-GX = np.arange(-8, 9) * 0.25                        # core nodes in standardised moneyness x = k / (0.2 sqrt T), -2 to 2
-NWING, WLO, WHI, WX = 4, 0.6, 1.4, 2.5              # wing nodes per side, out to 60% / 140% of forward (the quoted range) or x = -2.5 / 2.5, whichever is wider
 
-
-def _grid_row(T):
-    s = 0.2 * np.sqrt(T)
-    lo, hi = min(np.log(WLO), -WX * s), max(np.log(WHI), WX * s)
-    return np.r_[np.linspace(lo, GX[0] * s, NWING + 1)[:-1], GX * s, np.linspace(GX[-1] * s, hi, NWING + 1)[1:]]
-
-
-GKM = np.array([_grid_row(t) for t in GT])          # node log-moneyness k = ln K/F per tenor row (5 x 25): 17 core nodes plus 4 wing nodes each side
-NK = GKM.shape[1]
-I0 = NWING + int(np.where(np.isclose(GX, 0))[0][0])  # the ATM node
 NUM = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
-VAR_TARGET, NPC_MAX, LOOK, WARM, STRESS_W, BLEND = 0.95, 8, 1000, 60, 250, 0.25   # keep PCA scores until they explain 95% of daily variance, at most 8
-
-
-def n_components(ev):
-    return min(NPC_MAX, int(np.searchsorted(np.cumsum(ev), VAR_TARGET - 1e-12) + 1))
-
-FLOOR_Q = 0.25                                     # EWMA vol floor (quantile of the path)
 
 
 def ois_short(date):
@@ -514,72 +209,6 @@ def ois_short(date):
             P[ti] = (1 - si * sum(ai * P[pi] for pi, ai in zip(p[:-1], a[:-1]))) / (1 + si * a[-1])
     tt = np.array(sorted(P))
     return Curve(tt, -np.log([P[x] for x in tt]) / tt, "flat")
-
-
-def otm_n(k, w):
-    """Undiscounted out-of-the-money option on a forward of 1 (put for k < 0, call otherwise): accurate when tiny."""
-    sw = np.sqrt(w)
-    d1 = -k / sw + sw / 2
-    return np.where(k < 0, np.exp(k) * norm.cdf(-(d1 - sw)) - norm.cdf(-d1), norm.cdf(d1) - np.exp(k) * norm.cdf(d1 - sw))
-
-
-def call_n(k, w):
-    """Undiscounted call on a forward of 1, strike e^k, total variance w."""
-    sw = np.sqrt(w)
-    d1 = -k / sw + sw / 2
-    return norm.cdf(d1) - np.exp(k) * norm.cdf(d1 - sw)
-
-
-def grid_constraints():
-    """A c <= 0 for no-arbitrage on the grid of undiscounted calls c[j, i] (tenor j, node i); b holds constants."""
-    nT, nK = GKM.shape
-    rows, b = [], []
-    idx = lambda j, i: j * nK + i
-    for j in range(nT):
-        K = np.exp(GKM[j])
-        r = np.zeros(nT * nK); r[idx(j, 0)] = 1 / K[0]           # slope from (0, 1) to node 0 <= slope 0..1  (convexity incl. K = 0)
-        r[idx(j, 0)] += 1 / (K[1] - K[0]); r[idx(j, 1)] -= 1 / (K[1] - K[0]); rows.append(r); b.append(1 / K[0])
-        for i in range(nK - 1):                                   # decreasing in strike
-            r = np.zeros(nT * nK); r[idx(j, i + 1)] = 1; r[idx(j, i)] = -1; rows.append(r); b.append(0.0)
-        for i in range(1, nK - 1):                                # convex in strike
-            h0, h1 = K[i] - K[i - 1], K[i + 1] - K[i]
-            r = np.zeros(nT * nK); r[idx(j, i - 1)] = -1 / h0; r[idx(j, i)] = 1 / h0 + 1 / h1; r[idx(j, i + 1)] = -1 / h1
-            rows.append(r); b.append(0.0)
-        for i in range(nK):                                       # above intrinsic
-            r = np.zeros(nT * nK); r[idx(j, i)] = -1; rows.append(r); b.append(-max(1 - K[i], 0.0))
-    for j in range(nT - 1):                                       # calendar: c rises with T at fixed k; the longer row
-        for i in range(nK):                                       # is linear between its nodes at the shorter row's k
-            k, kn = GKM[j, i], GKM[j + 1]
-            m = int(np.clip(np.searchsorted(kn, k) - 1, 0, nK - 2)); a = (k - kn[m]) / (kn[m + 1] - kn[m])
-            r = np.zeros(nT * nK); r[idx(j, i)] = 1; r[idx(j + 1, m)] = -(1 - a); r[idx(j + 1, m + 1)] = -a; rows.append(r); b.append(0.0)
-    return np.array(rows), np.array(b)
-
-
-GA, GB = grid_constraints()
-
-
-def grid_ok(W, tol=1e-10):
-    return bool((GA @ call_n(GKM, W).ravel() - GB <= tol).all())
-
-
-def lp_repair(W):
-    """Smallest change that satisfies every grid constraint, measured in vol: L1 of the call-price changes, each divided by its vega
-    (a cheap far-wing option would otherwise absorb the whole repair with a huge vol move); back to total variance."""
-    c = call_n(GKM, W).ravel()
-    n = len(c)
-    vega = np.maximum((np.sqrt(GT)[:, None] * norm.pdf(-GKM / np.sqrt(W) + np.sqrt(W) / 2)).ravel(), 1e-6)   # dc/dvol per node
-    res = linprog(np.r_[1 / vega, 1 / vega], A_ub=np.hstack([GA, -GA]), b_ub=GB - GA @ c, bounds=[(0, None)] * (2 * n), method="highs")
-    c2 = (c + res.x[:n] - res.x[n:]).reshape(W.shape)
-    W2 = W.copy()
-    for j in range(W.shape[0]):
-        for i in range(W.shape[1]):
-            if abs(c2[j, i] - c.reshape(W.shape)[j, i]) > 1e-14:
-                k = GKM[j, i]                                     # invert the out-of-the-money price (put-call parity): exact in the deep wings
-                o = max(c2[j, i] - max(1 - np.exp(k), 0.0), 1e-300)
-                lo, hi = 1e-10, 25.0
-                with np.errstate(divide="ignore"):
-                    W2[j, i] = brentq(lambda w: np.log(otm_n(k, w)) - np.log(o), lo, hi, xtol=1e-14) if otm_n(k, lo) < o < otm_n(k, hi) else (lo if o <= otm_n(k, lo) else hi)
-    return W2, float(np.abs(res.x[:n] - res.x[n:]).sum())
 
 
 def vol_history(uid):
@@ -613,15 +242,6 @@ def vol_history(uid):
         ok.append((p["g_min"] >= 0, p["calendar_ok"]))
         atm.append(float(np.sqrt(svi_w(p, 0.0, GT[0]) / GT[0])))
     return pd.DatetimeIndex(dates), np.array(Ws), np.array(ok), np.array(atm), np.array(rm), np.array(rep), np.array(tm), np.array(rdv)
-
-
-def var_es(pnl, wt, a=0.01):
-    o = np.argsort(pnl)
-    p, ww = pnl[o], wt[o]
-    cw = np.cumsum(ww)
-    var = -p[np.searchsorted(cw, a)]
-    take = np.minimum(ww, np.maximum(a - (cw - ww), 0))
-    return float(var), float(-(take * p).sum() / a)
 
 
 def figures():
@@ -1052,8 +672,14 @@ def figures():
 
 
 # ------------------------------------------------------------------ content
+def v2_items():
+    """Items of the V2 list in README.md, the one place they are written."""
+    txt = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8").split("\n## V2\n", 1)[1].split("\n## ", 1)[0]
+    return [html.escape(re.sub("\x60([^\x60]+)\x60", r"\1", m)) for m in re.findall(r"^- \[[ xX]\] (.*)$", txt, flags=re.M)]
+
+
 def pick(s):
-    cls = {"Used": "use", "Check": "chk", "Not used": "no", "V2": "v2", "Stress": "chk"}.get(s, "chk")
+    cls = "v2" if re.match(r"V2\.\d", s) else {"Used": "use", "Check": "chk", "Not used": "no", "Stress": "chk"}.get(s, "chk")
     return f'<span class="pick {cls}">{s}</span>'
 
 
@@ -1065,8 +691,8 @@ def alternatives(S):
              ("Log-linear discount factors", r"\(\ln P\) linear between pillars, forwards flat", "Robust and fully local; the usual library default. Forward curve is a staircase " + ref(3), "Check"),
              ("Linear zero rates", r"\(z\) linear between pillars", "Simple; forwards jump at pillars", "Not used"),
              ("Cubic spline on zero rates", "Natural spline through the pillar zeros", "Smooth, but non-local: a bump at one pillar moves forwards well away from it", "Used"),
-             ("Monotone convex", "Hagan-West: piecewise quadratic forwards, constrained by the discrete forwards", "Built for curve construction: continuous, positive forwards, nearly local " + ref(3), "V2"),
-             ("Meeting-date steps", "Forwards flat between central bank meetings up to about 2Y", "How the front end is built in practice " + ref(6) + "; needs a generator change", "V2")]),
+             ("Monotone convex", "Hagan-West: piecewise quadratic forwards, constrained by the discrete forwards", "Built for curve construction: continuous, positive forwards, nearly local " + ref(3), "Decided (C3)"),
+             ("Meeting-date steps", "Forwards flat between central bank meetings up to about 2Y", "How the front end is built in practice " + ref(6) + "; needs a generator change", "V2.2")]),
              ("o-ois-shock", "Ways to shock a rate curve", [
              ("Par quotes, rebuilt", r"\(S_i + \Delta S_i\), re-bootstrap", "Same coordinates as the hedge instruments and the key-rate DV01", "Used"),
              ("Zero rates at vertices", r"\(z(T_v) + \Delta z(T_v)\), interpolate", "How FRTB and ISDA SIMM define rate risk factors " + ref(9) + "; result depends on the interpolation", "Check"),
@@ -1080,10 +706,10 @@ def alternatives(S):
         fwd=[("o-div", "Ways to move dividends when spot moves", [
              ("Sticky cash", "Dividends fixed in points", "Right for announced, near dividends " + ref(17), "Check"),
              ("Proportional", "Dividends scale with spot", "Right for far dividends " + ref(17), "Check"),
-             ("Cash to proportional blend", "Time-dependent mix", "Buehler's consistent model " + ref(17), "V2"),
+             ("Cash to proportional blend", "Time-dependent mix", "Buehler's consistent model " + ref(17), "V2.9"),
              ("Own risk factor", "Historical change of each year's implied points", "Uses the data; dividend risk becomes visible", "Used")])],
         surface=[("o-fit", "Ways to fit a vol surface", [
-             ("SVI-JW per expiry", "5 parameters per slice (ATM variance, ATM skew, wing slopes, minimum variance), fitted slice by slice; linear in total variance between slices", "The common desk practice for equity index " + ref(18) + "; the parameters stay readable. Not forced to be free of arbitrage; checks are logged, enforcing them is V2", "Used"),
+             ("SVI-JW per expiry", "5 parameters per slice (ATM variance, ATM skew, wing slopes, minimum variance), fitted slice by slice; linear in total variance between slices", "The common desk practice for equity index " + ref(18) + "; the parameters stay readable. Not forced to be free of arbitrage; checks are logged, and a grid that fails them is repaired (decision M1)", "Used"),
              ("SSVI", "One ρ and φ for all expiries", "Arbitrage-free surface in closed form " + ref(18) + "; weak at short maturities", "Not used"),
              ("eSSVI, slice by slice", "ρ per expiry, bounds enforced in sequence", "Robust, simple " + ref(20) + f"; fitted alongside: {S['fit_essvi']['rmse_bp']:.0f} bp from the quotes and {S['truth_rmse'][1]:.0f} bp from the truth, as a shared η and γ cannot follow real smiles across expiries", "Not used"),
              ("eSSVI, global", "Reparametrised domain, all slices at once", "Faster, always arbitrage-free " + ref(21), "Check"),
@@ -1097,7 +723,6 @@ def alternatives(S):
              ("Vertices (SIMM, FRTB)", "Vol at fixed expiry buckets", "Regulatory sensitivities " + ref(9) + ref(13), "Check")])],
     )
     return dict(all=g["ois"] + g["proj"] + g["fwd"] + g["surface"])
-
 
 
 REFS = [
@@ -1228,7 +853,7 @@ def story(F, S):
         + eq(r"\sigma_t^2 = \lambda\,\sigma_{t-1}^2 + (1-\lambda)\,(\Delta x_{t-1})^2")
         + P(f"with \\(\\lambda = {LAM}\\), the RiskMetrics daily value: the latest squared change gets weight {(1 - LAM) * 100:.0f}% and older ones lose half their weight every {hl:.0f} days. "
             r"\(\sigma(h)\) uses changes up to \(h-1\) only, so a large move is never divided by a volatility that already contains it. "
-            "EWMA has one parameter and cannot fail to estimate; GARCH per factor would add mean reversion at the cost of a fit per factor, and is a V2 cross-check.")
+            "EWMA has one parameter and cannot fail to estimate; GARCH per factor would add mean reversion at the cost of a fit per factor, and is a cross-check (V2.3).")
         + ex(f"10Y ESTR on {oe['day']}: \\(\\Delta x = {oe['raw']:+.1f}\\) bp at \\(\\sigma(h) = {oe['sig_h']:.1f}\\) bp; today \\(\\sigma(T_0+1) = {oe['sig_now']:.1f}\\) bp. "
              f"\\(\\Delta x^{{\\text{{FHS}}}} = {oe['raw']:+.1f} \\times {oe['sig_now']:.1f}/{oe['sig_h']:.1f} = {oe['fhs']:+.1f}\\) bp. "
              f"That day was {'more' if scale < 1 else 'less'} volatile than today, so its move is scaled {'down' if scale < 1 else 'up'} by {abs(1 - scale) * 100:.0f}%.")
@@ -1261,7 +886,7 @@ def story(F, S):
             "The spline links every pillar to every other, so the equations are solved together (least squares on all pillars), which also yields the Jacobian from zero-rate to par-rate risk (decision C2).")
         + P(f"Between pillars the quotes say nothing, and the interpolation decides. The generator's own curve tests that choice: its forward lies within {S['fwd_gap_bp']:.1f} bp of \\(f(t)\\) at every maturity. "
             "What it cannot see is locality: bump the 10Y quote and the spline moves forwards at 2Y and 30Y too (details), so a 10Y hedge would report risk in other buckets. "
-            "Monotone convex interpolation " + refk('Hagan') + " keeps forwards smooth and nearly local; it is the recommended replacement (decision C3, V2).")
+            "Monotone convex interpolation " + refk('Hagan') + " keeps forwards smooth and nearly local; it is the decided replacement (decision C3), not built yet.")
         + H("EURIBOR 6M: the projection curve")
         + P("A EURIBOR swap pays a 6-month unsecured interbank rate, which carries bank credit and liquidity and so sits above ESTR. "
             r"Since 2008 one curve cannot both discount at ESTR and project EURIBOR, so a second curve \(P_p\) projects the coupons while discounting stays on ESTR \(P\), with \(\tau = \tfrac12\):")
@@ -1285,7 +910,7 @@ def story(F, S):
             + fig("envelope", "scenario", "EUR ESTR quotes: 1% and 99% of the scenario changes per tenor, bp, unfiltered (HS) and rescaled (FHS)"))
         + det("Details: key-rate risk, bootstrap arithmetic, government spread",
               P(f"Government bonds trade away from OIS by supply, liquidity and credit: today the 10Y EUR AAA par yield is \\(y^{{\\text{{gov}}}}_{{10Y}} = S_{{10Y}} + s\\) with \\(s\\) = {mn(ge['g'])} bp, one curve-level gap. "
-                "A bond will be priced off ESTR plus its own Z-spread, the constant spread that reprices it, which separates rate risk from spread risk (decision C5, V2)."),
+                "A bond will be priced off ESTR plus its own Z-spread, the constant spread that reprices it, which separates rate risk from spread risk (decision C5), not built yet."),
               P(f"A three-factor model (level, slope, curvature) would be smoother than shocking quotes, but would flatter here: the generator builds rates from a Nelson-Siegel curve, so three components explain {S['pca3']:.2f}% of daily ESTR changes, "
                 "more than real curves allow " + refk('Litterman') + "."),
               P(r"The spline is not local. After a 1 bp bump of the 10Y quote, log-linear discount factors move the forward by "
@@ -1383,7 +1008,7 @@ def story(F, S):
         + eq(r"g(k) = \Big(1 - \frac{k\,w'}{2w}\Big)^2 - \frac{w'^2}{4}\Big(\frac1w + \frac14\Big) + \frac{w''}{2} \ge 0")
         + P(r"and it is free of calendar arbitrage when \(w(k,T)\) does not fall in \(T\). "
             f"The raw fit fails one of the two on {vs['fit_fail']} of {vs['n_days']} days ({vs['fail_by'][0]} negative density, {vs['fail_by'][1]} crossing; some both), mostly crossings where the quotes themselves cross. "
-            "We log these rather than enforce them; enforcing them, here or on the scenario grids, is V2. "
+            "We log these rather than enforce them on the fit; any daily or scenario grid that fails the static check is repaired instead (decision M1). "
             f"An arbitrage-free spline correction on SVI-JW was built and removed: it brought the fit to the quote noise but needed a second solver.")
         + det("Details: JW to raw map, interpolation example, the generator's smiles",
               P(r"Before the first expiry \(w = \tilde w_1\,T/T_1\); after the last, \(w = \tilde w_n + \max(\text{last slope}, 0)\,(T - T_n)\): the last forward variance continues, floored at zero."),
@@ -1415,7 +1040,7 @@ def story(F, S):
         + P("No pricer uses \\(a, b, \\rho, m, \\sigma\\) or \\(v, \\psi, p, c, \\tilde v\\). They use vols at strikes and expiries, so that is where the factors should live: "
             "a level per expiry for the vanillas, a skew for the barrier and the put wing, the wings and the term structure for the variance and vol swaps. "
             r"Two inputs are not on the surface at all: the basket's correlation, and Bergomi's vol-of-vol, which sets how far the vol swap's fair strike sits below \(\sqrt{K_{\text{var}}}\). "
-            r"In V1 a scenario moves \(\xi_0\) through the shocked surface and holds vol-of-vol fixed; making vol-of-vol a factor of its own is open (SPEC B5). "
+            r"In V1 a scenario moves \(\xi_0\) through the shocked surface and holds vol-of-vol fixed; making vol-of-vol a factor of its own is open (SPEC §B5). "
             "The pricers themselves are the next stage; the 3M put of the worked result is the one priced here.")
         + H("Sticky grid, principal components, shock")
         + P("Three steps, each simple.")
@@ -1475,7 +1100,7 @@ def story(F, S):
 )
         + P("Why this and not something simpler. Clipping each violation on its own (lift a slice to the one before it, raise a butterfly to zero) fixes one row and breaks its neighbours; "
             "a refit of SVI on every scenario grid is a nonlinear fit per scenario whose own arbitrage is logged, not enforced, so it would not guarantee a clean grid. "
-            "One LP per failing grid is the shortest route that ends with every check passed. A refit of SVI on each scenario grid stays V2.")
+            "One LP per failing grid is the shortest route that ends with every check passed. For the barrier's local vol, each repaired grid is then refitted with SVI-JW (decided P1).")
         + det("Details: smile dynamics, stability of the components",
               P(f"Sticky moneyness (decision S5): after a 10% fall in spot, 3M ATM vol under sticky strike is {S['sticky_up']:.1f} vol points above sticky moneyness (ATM skew {S['skew3m']:.2f} per unit \\(k\\)). "
                 "Equity indices sit between the two regimes " + refk('Derman') + refk('Bergomi') + "; historical simulation does not impose either, the shared day decides."),
@@ -1509,19 +1134,12 @@ def story(F, S):
             r"(finite difference) and \(\varepsilon_d\) the part of the daily grid change outside the components:")
         + eq(r"R = -\operatorname{quantile}_{1\%}\big(g^\top \varepsilon_d\big)_{d \in \text{last } L} ")
         + P(f"\\(R\\) = €{vs['res_add']:,.0f}, and the charge is \\(\\text{{ES}} + R\\) = €{vs['es']:,.0f} + €{vs['res_add']:,.0f} = €{vs['tot']:,.0f}, "
-            f"{vs['tot'] / abs(vs['V0']) * 100:.0f}% of the premium received. Two add-ons are not in it (V2, decision R2): one for fit error, and a minimum per short option, "
+            f"{vs['tot'] / abs(vs['V0']) * 100:.0f}% of the premium received. Two add-ons are not in it (V2.6, decision R2): one for fit error, and a minimum per short option, "
             "because a far out-of-the-money short option can score almost nothing in VaR and ES while carrying gap risk.")
         + fig("pnl_hist", "scenario", "Weighted scenario P&amp;L of the put, thousand euro: share of total weight per bin, %"))
 
     # ---------------------------------------------------------------- 7 not built
-    out["v2"] = (
-        ul("Monotone convex interpolation (Hagan-West) in place of the cubic spline on zero rates (decision C3), so a quote bump stays near its pillar.",
-           "A Z-spread per government bond; today only the curve-level gap (decision C5).",
-           "A refit of SVI on each scenario grid; today a shocked grid is priced as it comes out of the shock and the repair.",
-           "Vol-of-vol as its own risk factor for the vol swap (the daily change of a rolling estimate); today it is held fixed in scenarios and only \\(\\xi_0\\) moves. First check whether its daily changes are more than estimation noise.",
-           "A GJR-GARCH(1,1) check of the floored EWMA filter on the vol scores, to test whether the single decay misses mean reversion or the leverage effect.",
-           r"Add-ons for fit error (\(|\text{vega}| \times\) fit RMSE) and a minimum per short option (decision R2).",
-           "A short-expiry ATM skew that stays finite as \\(T \\to 0\\), with wing slopes fitted separately and capped below Lee's bound, aimed at the 1W misfit."))
+    out["v2"] = ul(*v2_items())
 
     # ---------------------------------------------------------------- 8 choices and references
     out["choices"] = alts(A["all"])
@@ -1529,7 +1147,7 @@ def story(F, S):
 
 
 TITLES = [("glance", "At a glance"), ("scen", "How a scenario is built"), ("rates", "Rate curves"), ("fwd", "Equity forward"), ("fit", "Vol surface fit"),
-          ("vol", "Vol scenarios"), ("result", "Worked result: a short 3M put"), ("v2", "Not built yet (V2)"), ("choices", "Choices and references")]
+          ("vol", "Vol scenarios"), ("result", "Worked result: a short 3M put"), ("v2", "Not built yet: the V2 list"), ("choices", "Choices and references")]
 
 
 def page(F, S):
@@ -1573,7 +1191,7 @@ def page(F, S):
   <nav aria-label="On this page">{nav}</nav>
 </header>
 {secs}
-<footer><p>Generated by <code>scripts/build_curves_surfaces.py</code> from <code>data/canonical</code>. Companion page: <a href="how_it_works.html">how the synthetic market works</a>. Open choices: <a href="decisions.html">decisions board</a>.</p></footer>
+<footer><p>Generated by <code>scripts/build_curves_surfaces.py</code> from <code>data/canonical</code>. Companion page: <a href="how_it_works.html">how the synthetic market works</a>. Open choices: <a href="/#decisions">decisions board</a>.</p></footer>
 </main>
 </body>
 </html>"""
@@ -1583,10 +1201,12 @@ CACHE = Path("data/_cache/curves_figures.pkl")
 
 
 def _compute_key():
-    """Hash of everything figures() depends on: the code above the content marker, the smile module, and the input data files."""
+    """Hash of everything figures() depends on: the code above the content marker, every module in src/randr, build_writeup.py,
+    and the input data files. Hashing all of src/randr (not a hand-kept list) means a model change can never reuse stale figures."""
     src = Path(__file__).read_text(encoding="utf-8")
     h = hashlib.sha256(src[:src.index("# " + "-" * 66 + " content")].encode())
-    h.update((Path(__file__).parents[1] / "src/randr/marketdata/smiles.py").read_bytes())
+    for f in sorted((Path(__file__).parents[1] / "src/randr").rglob("*.py")):
+        h.update(f.read_bytes())
     h.update((Path(__file__).parent / "build_writeup.py").read_bytes())
     for f in sorted(p for d in (CANON, TRUTH) for p in d.rglob("*") if p.is_file()):
         st = f.stat()

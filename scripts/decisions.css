@@ -70,3 +70,13 @@ dialog textarea{width:100%;font:13px/1.45 ui-monospace,monospace;background:var(
 @media (max-width: 900px){ .dec-grid{grid-template-columns:1fr} .dec-figs{position:static} .actions{margin-left:0} }
 .stakes.new{color:var(--canonical)}
 .state.reask{color:var(--truth, #b45309)}
+.dec.draft{border-left-color:var(--accent)}
+.stakes.drafttag{color:var(--accent)}
+.draft-opts{display:flex;gap:10px;flex-wrap:wrap}
+.draft-opts .opt{flex:1 1 220px}
+.new-q{display:block;margin:8px 0 28px}
+.challenge{border:1px dashed var(--axis);border-radius:9px;padding:10px 14px;margin:0 0 14px;max-width:80ch;color:var(--ink2)}
+.challenge p{margin:0 0 6px}
+.challenge b{color:var(--ink)}
+.challenge ul{margin:0;padding-left:1.2em}
+

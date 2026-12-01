@@ -1,7 +1,7 @@
 # Risk and Reconciliation
 
 A multi-asset book (EUR, USD, SEK) on a fully synthetic market: full revaluation, risk, and NAV reconciliation.
-Design: [SPEC.md](SPEC.md). Open choices: the decisions board `reports/decisions.html` (source `docs/decisions.yaml`, Stage 2 curves and surfaces so far); the rest still in [docs/decisions.md](docs/decisions.md).
+Design: [SPEC.md](SPEC.md). Open choices: the Decisions tab of the dashboard, `uv run python scripts/board.py` (source `docs/decisions.yaml`, Stage 2 curves and surfaces so far); the rest still in [docs/decisions.md](docs/decisions.md).
 
 ## V1
 
@@ -10,7 +10,7 @@ Design: [SPEC.md](SPEC.md). Open choices: the decisions board `reports/decisions
 - **How:** the mechanics in short concrete steps, with every symbol defined where it first appears and with numbers from this data set.
 - **Where it comes from:** the theory, market convention or paper, cited.
 - **How the pieces relate:** say when two quantities are views of the same thing (e.g. spot variance \(v_t\) and the forward variance curve \(\xi_t(\tau)\), with \(\xi_t(0) = v_t\)).
-- **Page = code:** after writing, check every claim and number against the code and data, fix the page, and list the remaining differences. Anything described but not built is marked as V2.
+- **Page = code:** after writing, check every claim and number against the code and data, fix the page, and list the remaining differences. Anything described but not built in V1 goes on the V2 list below and is cited by its id (V2.n).
 
 ### Stage 1: Synthetic market and data layer (done)
 
@@ -24,12 +24,13 @@ Design: [SPEC.md](SPEC.md). Open choices: the decisions board `reports/decisions
 
 ### Stage 2: Risk dashboard
 
-- [ ] Curve fitting: OIS discount and IBOR projection curves per currency
+- [ ] Curve fitting: OIS discount and IBOR projection curves per currency, real conventions (A5), global Newton (C2), monotone convex (Hagan-West) interpolation (C3)
+- [ ] Bonds: OIS plus one Z-spread per bond (C5)
 - [ ] Surface fitting: SVI-JW per index and day, interpolated and extrapolated in T, butterfly, wing and calendar checks (logged; failing daily and scenario grids repaired by the smallest vega-weighted change in call prices)
 - [ ] Pricers: bonds, IRS, BS vanillas, SLV barrier, Bergomi vol swap, variance swap, basket
 - [ ] Full revaluation engine: P&L matrix [scenario × instrument]
 - [ ] Volatility filtering and fitting: EWMA / GARCH per risk factor, standardised residuals
-- [ ] FHS scenario generator: 250-day window, residuals rescaled to today's vol
+- [ ] FHS scenario generator: 1,000 filtered days plus a 25% blend of the 250-day stress window, every factor on the same days (R1), residuals rescaled to today's vol
 - [ ] Sensitivities: DV01 (parallel, key rate), delta, gamma, vega buckets, FX delta
 - [ ] VaR / ES, Euler contributions by instrument, type and currency
 - [ ] Backtesting (Kupiec)
@@ -51,13 +52,19 @@ Design: [SPEC.md](SPEC.md). Open choices: the decisions board `reports/decisions
 
 ## V2
 
-- [ ] Surface fit: short-end ATM skew that stays finite at T → 0; wing slopes fitted separately from the ATM shape, capped below Lee's bound; event (W-shaped) smiles
-- [ ] Curve interpolation: monotone convex (Hagan-West) in place of the cubic spline
-- [ ] Bond Z-spreads over OIS per bond (today: government-minus-OIS gap per maturity)
-- [ ] OIS front end on central bank meeting dates (needs a generator change)
-- [ ] GARCH filtering as a full alternative to EWMA; PCA-based curve shocks
-- [ ] Vol surface scores: GJR-GARCH(1,1) per PCA score as a check against the floored EWMA filter
-- [ ] Vol charge add-ons beyond the residual: fit error (|vega| × fit RMSE) and a short-option minimum (decision R2)
+Every V2 item lives here and only here, with a stable id. Other files cite the id ("V2.7"), never their own list. A new item takes the next number; ids are never reused.
+
+- [ ] V2.1 Surface fit: short-end ATM skew that stays finite at T → 0; wing slopes fitted separately from the ATM shape, capped below Lee's bound; event (W-shaped) smiles. Aimed at the 1W misfit
+- [ ] V2.2 OIS front end on central bank meeting dates (needs a generator change)
+- [ ] V2.3 GARCH filtering as a full alternative to EWMA (V1 fits GARCH(1,1) alongside as a diagnostic); PCA-based curve shocks
+- [ ] V2.4 Vol surface scores: GJR-GARCH(1,1) per PCA score as a check against the floored EWMA filter (mean reversion, leverage effect)
+- [ ] V2.5 Basket model: V1 is correlated GBM with each asset's vol at one strike; look at a Gaussian/t copula over SLV or local-vol marginals, or a multi-asset LV
+- [ ] V2.6 Vol charge add-ons beyond the residual: fit error (|vega| × fit RMSE) and a short-option minimum of 0.5% of short notional (decided R2)
+- [x] V2.7 Refit SVI on each scenario grid: moved into V1 (decided P1, 2026-12-01)
+- [ ] V2.8 Vol-of-vol as its own risk factor for the vol swap (daily change of a rolling estimate; decided M2 holds it fixed in V1). Check first whether its daily changes are more than estimation noise
+- [ ] V2.9 Dividends: Buehler's cash-to-proportional blend (a time-dependent mix of sticky cash and proportional) as a way to move dividends with spot
+- [ ] V2.10 Local vol construction: revisit decided P1 (SVI-JW refit on each scenario grid, Dupire on the slices) against Andreasen-Huge on the grid's call prices and Dupire on a smoothly interpolated grid; compare negative or floored local variance, fit misses and the grid repricing error under the daily SLV scheme on the repaired scenario grids
+- [ ] V2.11 Bergomi parameters: revisit decided P3 (shape once, ν and ρ_sv monthly) against reviewed fixed values with the estimator run quarterly as a monitor, or a full rolling estimate; decide on the surface-ATM fit and the no-jump regeneration
 
 ## Run
 
@@ -69,8 +76,8 @@ uv run python scripts/build_canonical.py           # data/canonical + docs/unive
 uv run python scripts/build_market_dashboard.py    # reports/market_data.html
 uv run python scripts/build_writeup.py             # reports/how_it_works.html
 uv run python scripts/build_curves_surfaces.py     # reports/curves_and_surfaces.html
-uv run python scripts/build_decisions.py           # reports/decisions.html (open decisions board, from docs/decisions.yaml)
-uv run pytest
+uv run python scripts/board.py                     # dashboard at http://localhost:8765/: overview, decisions board, card ids
+uv run pytest tests/test_<module>.py   # the tests for what you changed; the full suite before a PR
 ```
 
 `data/` and `reports/` are generated and not tracked.
@@ -83,6 +90,11 @@ src/randr/
   marketdata/ simulation, mock vendors, ingester, raw-data checks
   canonical/  contract universe and cleaned market tables
   dashboard/  market data monitor
-scripts/      entry points
-tests/
+  curves/     bootstrap.py: OIS / IBOR bootstrap (still generator conventions, spline or log-linear)
+  surfaces/   svi.py: SVI-JW fit and reading; essvi.py: comparison only; grid.py: scenario grid, check, repair
+  scenarios/  fhs.py: EWMA, PCA, component rule, lookback constants
+  risk/       measures.py: weighted VaR / ES
+scripts/      entry points: read data, call src/randr, write pages (no model code)
+experiments/  dated one-off studies that feed a decision card
+tests/        one file per module; run the file you touched
 ```
