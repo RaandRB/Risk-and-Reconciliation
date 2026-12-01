@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from randr.marketdata.calendars import Calendars
+from randr.conventions.calendar import Calendars
 from randr.marketdata.ingest import apply_quirks, publish, write_raw, write_reference
 from randr.marketdata.listed import listings, series_file
 from randr.marketdata.params import draw

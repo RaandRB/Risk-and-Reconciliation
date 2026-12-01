@@ -104,12 +104,17 @@ def svi_slice(fit, j, k):
 
 
 def svi_w(fit, k, T):
-    """Total variance at any (k, T). In k: svi_slice. In T, at fixed k: each slice is first lifted to the running maximum of the
-    slices before it (no calendar arbitrage between slices), then linear in total variance between slices, proportional to T
-    before the first slice, and the last forward variance (floored at 0) carried on after the last."""
-    Ts = fit["T"]
+    """Total variance at any (k, T). In k: svi_slice. In T, at fixed k: join_T."""
+    return join_T(fit["T"], lambda j, k: svi_slice(fit, j, k), k, T)
+
+
+def join_T(Ts, slice_w, k, T):
+    """Total variance at (k, T) from slices j = 0.. at expiries Ts, slice_w(j, k) being slice j's total variance. In T, at fixed k:
+    each slice is first lifted to the running maximum of the slices before it (no calendar arbitrage between slices), then linear
+    in total variance between slices (so the T-derivative is piecewise constant and jumps at each expiry), proportional to T before
+    the first slice, and the last forward variance (floored at 0) carried on after the last."""
     k, T = np.broadcast_arrays(np.asarray(k, float), np.asarray(T, float))
-    Wk = np.maximum.accumulate(np.array([svi_slice(fit, j, k) for j in range(len(Ts))]), axis=0)
+    Wk = np.maximum.accumulate(np.array([slice_w(j, k) for j in range(len(Ts))]), axis=0)
     out = np.empty(k.shape)
     lo = T <= Ts[0]
     hi = T >= Ts[-1]

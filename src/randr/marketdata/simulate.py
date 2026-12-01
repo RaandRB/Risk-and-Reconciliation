@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from randr.conventions.instruments import BondTerms, bond_flows
+
 from .smiles import SmileShapes
 
 DT = 1.0 / 252.0
@@ -62,6 +64,23 @@ def _ou_step(x, kappa, vol, z):
     return x * a + vol * np.sqrt((1 - a * a) / (2 * kappa)) * z
 
 
+class TruthCurve:
+    """One day's true curve as an object with .zero(t) and .df(t), t in curve time (ACT/365F from the day).
+    OIS: Nelson-Siegel; govt: OIS minus the spread nodes; the shape the curve fit is checked against."""
+
+    def __init__(self, b0, b1, b2, lam, spread=None):
+        self.p, self.spread = (b0, b1, b2, lam), spread
+
+    def zero(self, t):
+        t = np.atleast_1d(np.asarray(t, float))
+        z = ns_zero(t, *self.p)
+        return z - self.spread(t) if self.spread is not None else z
+
+    def df(self, t):
+        t = np.atleast_1d(np.asarray(t, float))
+        return np.exp(-self.zero(t) * t)
+
+
 def ns_zero(tau, b0, b1, b2, lam):
     """Nelson-Siegel continuously compounded zero rate; arrays broadcast (dates x tenors)."""
     tau = np.maximum(np.asarray(tau, float), 1e-6)
@@ -105,6 +124,20 @@ class World:
         r = self.rates[ccy]
         return ns_zero(np.asarray(tau)[None, :], r.b0.values[:, None], r.b1.values[:, None],
                        r.b2.values[:, None], self.params["rates"]["ccy"][ccy]["ns_lambda"])
+
+    def ois_curve(self, ccy, i) -> TruthCurve:
+        r = self.rates[ccy].iloc[i]
+        return TruthCurve(r.b0, r.b1, r.b2, self.params["rates"]["ccy"][ccy]["ns_lambda"])
+
+    def govt_curve(self, ccy, i) -> TruthCurve:
+        tn, nodes = self.spread_nodes[ccy]
+        c = self.ois_curve(ccy, i)
+        c.spread = lambda t: interp_nodes(t, tn, nodes[i:i + 1])[0] / 1e4
+        return c
+
+    def basis_at(self, ccy, i, t):
+        tn, nodes = self.basis_nodes[ccy]
+        return interp_nodes(t, tn, nodes[i:i + 1])[0] / 1e4
 
     def govt_zero(self, ccy, tau):
         tn, nodes = self.spread_nodes[ccy]
@@ -355,24 +388,17 @@ def _bond_prices(w: World, rng) -> pd.DataFrame:
         if not live.any():
             continue
         d = dates[live]
-        # annual coupon schedule back from maturity
-        cds = [mat]
-        while cds[-1] > d[0] - pd.DateOffset(years=1):
-            cds.append(cds[-1] - pd.DateOffset(years=1))
-        cds = pd.DatetimeIndex(sorted(cds))
+        terms = BondTerms(cpn, mat.date(), ccy, issue=iss.date())   # conventions (A7): ACT/ACT ICMA, short front stub
         rich = np.zeros(len(d)); z = rng.standard_normal(len(d))
         for t in range(1, len(d)):
             rich[t] = _ou_step(rich[t - 1], 4.0, 0.0010, z[t])
         idx = np.where(live)[0]
         clean = np.empty(len(d)); acc = np.empty(len(d)); dirty = np.empty(len(d))
         for k, (t, day) in enumerate(zip(idx, d)):
-            fut = cds[cds > day]
-            prev = cds[cds <= day][-1] if (cds <= day).any() else fut[0] - pd.DateOffset(years=1)
-            tau = (fut - day).days.values / 365.0
-            zr = w.govt_zero(ccy, tau)[t] + rich[k]
-            df = np.exp(-zr * tau)
-            dirty[k] = cpn * df.sum() + 100 * df[-1]
-            acc[k] = cpn * (day - prev).days / (fut[0] - prev).days
+            f = bond_flows(terms, day.date())
+            df = w.govt_curve(ccy, t).df(f.t) * np.exp(-rich[k] * f.t)
+            dirty[k] = (f.amount * df).sum()
+            acc[k] = f.accrued
             clean[k] = dirty[k] - acc[k]
         out.append(pd.DataFrame(dict(date=d, bond=bid, ccy=ccy, coupon=cpn, maturity=mat,
                                      clean=clean, accrued=acc, dirty=dirty)))

@@ -55,4 +55,4 @@ def read_table(path: Path, columns=None, filters=None) -> pd.DataFrame:
     ds = pads.dataset(path, format="parquet", partitioning="hive" if path.is_dir() else None)
     t = ds.to_table(columns=columns, filter=filters)
     df = t.to_pandas()
-    return df.drop(columns=["year"], errors="ignore")
+    return df.drop(columns=["year"], errors="ignore") if path.is_dir() else df     # a hive year is a partition artefact; a file's own year column is data

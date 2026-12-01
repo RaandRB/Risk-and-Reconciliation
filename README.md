@@ -1,7 +1,7 @@
 # Risk and Reconciliation
 
 A multi-asset book (EUR, USD, SEK) on a fully synthetic market: full revaluation, risk, and NAV reconciliation.
-Design: [SPEC.md](SPEC.md). Open choices: the Decisions tab of the dashboard, `uv run python scripts/board.py` (source `docs/decisions.yaml`, Stage 2 curves and surfaces so far); the rest still in [docs/decisions.md](docs/decisions.md).
+Design: [SPEC.md](SPEC.md). Open choices: the Decisions tab of the dashboard, `workbench` (source `docs/decisions.yaml`, Stage 2 curves and surfaces so far); the rest still in [docs/decisions.md](docs/decisions.md).
 
 ## V1
 
@@ -65,6 +65,8 @@ Every V2 item lives here and only here, with a stable id. Other files cite the i
 - [ ] V2.9 Dividends: Buehler's cash-to-proportional blend (a time-dependent mix of sticky cash and proportional) as a way to move dividends with spot
 - [ ] V2.10 Local vol construction: revisit decided P1 (SVI-JW refit on each scenario grid, Dupire on the slices) against Andreasen-Huge on the grid's call prices and Dupire on a smoothly interpolated grid; compare negative or floored local variance, fit misses and the grid repricing error under the daily SLV scheme on the repaired scenario grids
 - [ ] V2.11 Bergomi parameters: revisit decided P3 (shape once, ν and ρ_sv monthly) against reviewed fixed values with the estimator run quarterly as a monitor, or a full rolling estimate; decide on the surface-ATM fit and the no-jump regeneration
+- [ ] V2.12 NAV FX fixing: check the ECB reference (decided R10) against the end-of-day snapshot, and size the timing residual it leaves in the explain
+- [ ] V2.13 OIS spot stub: no quote fixes the curve over the two days to spot, so 1W and 1M zeros miss the generator's by up to 0.3 bp (tests hold them to 0.5 bp). Check whether a T/N or overnight instrument from the fixing should pin it; needs the generator's fixing consistent with its curve (up to 33 bp apart today)
 
 ## Run
 
@@ -76,7 +78,7 @@ uv run python scripts/build_canonical.py           # data/canonical + docs/unive
 uv run python scripts/build_market_dashboard.py    # reports/market_data.html
 uv run python scripts/build_writeup.py             # reports/how_it_works.html
 uv run python scripts/build_curves_surfaces.py     # reports/curves_and_surfaces.html
-uv run python scripts/board.py                     # dashboard at http://localhost:8765/: overview, decisions board, card ids
+workbench                     # dashboard at http://localhost:8765/: overview, decisions board, card ids
 uv run pytest tests/test_<module>.py   # the tests for what you changed; the full suite before a PR
 ```
 

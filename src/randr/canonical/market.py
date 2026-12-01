@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from randr.marketdata import raw as rw
-from randr.marketdata.calendars import Calendars
+from randr.conventions.calendar import Calendars
 from randr.marketdata.vendors import DATASETS, local_calendar_for
 
 from . import io
@@ -28,6 +28,7 @@ _d = Term("date", "date", "", "Value date (the market date the observation descr
 _iid = Term("instrument_id", "string", "", "Universe key")
 _corr = Term("corrected", "bool", "", "True when a vendor correction replaced the first print")
 _src = Term("source", "string", "", "source/dataset it came from")
+_rev = Term("revised", "date", "", "Date the stored value was last published when a correction replaced the first print; empty if never corrected", required=False)
 
 TABLES: dict[str, dict] = {
     "option_eod": dict(doc="Exchange settlement of every live listed option, per day until expiry (ages: same contract, shrinking T).",
@@ -39,32 +40,32 @@ TABLES: dict[str, dict] = {
                        key=("date", "instrument_id"), partition="date"),
     "bond_eod": dict(doc="Vendor bond prices per 100 nominal.",
                      terms=(_d, _iid, Term("clean_price", "float64", "per 100", "Clean price"), Term("accrued", "float64", "per 100", "Accrued interest"),
-                            Term("dirty_price", "float64", "per 100", "clean + accrued"), _corr, _src), key=("date", "instrument_id"), partition=None),
+                            Term("dirty_price", "float64", "per 100", "clean + accrued"), _corr, _rev, _src), key=("date", "instrument_id"), partition=None),
     "index_eod": dict(doc="Official index closes and the index points of dividends going ex that day.",
                       terms=(_d, _iid, Term("close", "float64", "index points", "Official close"),
-                             Term("dividend_points", "float64", "index points", "Index points of dividends ex on this date", required=False), _corr),
+                             Term("dividend_points", "float64", "index points", "Index points of dividends ex on this date", required=False), _corr, _rev),
                       key=("date", "instrument_id"), partition=None),
     "fx_eod": dict(doc="FX quotes: market snapshot (bid/mid/ask) and the ECB reference rate (mid only).",
                    terms=(_d, _iid, _src, Term("bid", "float64", "quote ccy per base", "Bid", required=False),
-                          Term("mid", "float64", "quote ccy per base", "Mid"), Term("ask", "float64", "quote ccy per base", "Ask", required=False), _corr),
+                          Term("mid", "float64", "quote ccy per base", "Mid"), Term("ask", "float64", "quote ccy per base", "Ask", required=False), _corr, _rev),
                    key=("date", "instrument_id", "source"), partition=None),
     "rate_fixings": dict(doc="Policy rates, overnight benchmarks and IBOR fixings per rate index.",
                          terms=(_d, Term("published", "date", "", "Publication date (value date + publication lag)"),
-                                Term("index_id", "string", "", "RATEIDX instrument_id"), Term("value", "float64", "decimal", "Rate, 0.0175 = 1.75 %"), _corr, _src),
+                                Term("index_id", "string", "", "RATEIDX instrument_id"), Term("value", "float64", "decimal", "Rate, 0.0175 = 1.75 %"), _corr, _rev, _src),
                          key=("date", "index_id"), partition=None),
     "curve_quotes": dict(doc="Constant-maturity curve inputs: par swap rates, govt par yields and zero rates.",
                          terms=(_d, Term("curve_id", "string", "", "Curve identifier, <CCY>.<family>.<index>"),
                                 Term("tenor", "string", "", "Normalised tenor (1W, 3M, 10Y)"), Term("tenor_years", "float64", "years", "Tenor as a year fraction"),
-                                Term("quote_type", "string", "", "par_swap | par_yield | zero_rate"), Term("value", "float64", "decimal", "Rate"), _corr, _src),
+                                Term("quote_type", "string", "", "par_swap | par_yield | zero_rate"), Term("value", "float64", "decimal", "Rate"), _corr, _rev, _src),
                          key=("date", "curve_id", "tenor"), partition=None),
     "vol_surface": dict(doc="Vendor implied vols on a constant-maturity grid (does not age: '1M 100 %' is a new option every day).",
                         terms=(_d, Term("underlying_id", "string", "", "INDEX instrument_id"), Term("tenor", "string", "", "Constant-maturity tenor"),
                                Term("tenor_years", "float64", "years", "Tenor as a year fraction"),
-                               Term("moneyness", "float64", "decimal", "Strike / spot, 1.0 = ATM spot"), Term("implied_vol", "float64", "decimal", "Implied vol"), _corr),
+                               Term("moneyness", "float64", "decimal", "Strike / spot, 1.0 = ATM spot"), Term("implied_vol", "float64", "decimal", "Implied vol"), _corr, _rev),
                         key=("date", "underlying_id", "tenor", "moneyness"), partition="date"),
     "implied_dividends": dict(doc="Vendor implied dividend points per index and calendar year.",
                               terms=(_d, Term("underlying_id", "string", "", "INDEX instrument_id"), Term("year", "int64", "", "Dividend year"),
-                                     Term("dividend_points", "float64", "index points", "Implied dividends for the year"), _corr),
+                                     Term("dividend_points", "float64", "index points", "Implied dividends for the year"), _corr, _rev),
                               key=("date", "underlying_id", "year"), partition=None),
 }
 FIXES = (Term("dataset", "string", "", "source/dataset"), Term("date", "date", "", "Value date"), Term("ticker", "string", "", "Raw ticker", required=False),
@@ -98,8 +99,9 @@ def tenor_years(t: str) -> float:
 
 
 class Cleaner:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, first_print: bool = False):
         self.root = root
+        self.first_print = first_print        # keep the first print of every key: the data as it was before any correction
         self.fixes: list[pd.DataFrame] = []
         self.cal = Calendars("2018", "2032")
 
@@ -114,12 +116,14 @@ class Cleaner:
         tag = f"{src}/{ds}"
         raw = rw.load(self.root, src, ds)
         corr = rw.corrections(raw)
-        cur = rw.latest(raw)
+        cur = rw.latest(raw, first=self.first_print)
         cur["corrected"] = False
         if len(corr):
             k = corr.set_index(rw.KEY).index
             cur.loc[cur.set_index(rw.KEY).index.isin(k), "corrected"] = True
-            self.log(tag, corr, "applied_correction", corr.first_print.values, corr.corrected.values, "late vendor correction")
+            if not self.first_print:
+                self.log(tag, corr, "applied_correction", corr.first_print.values, corr.corrected.values, "late vendor correction")
+        cur["revised"] = pd.to_datetime(cur.ingested_at, utc=True).dt.tz_convert(None).dt.normalize().where(cur.corrected)
         m = META[(src, ds)]
         if m.holiday_mode == "stale":
             lc = local_calendar_for(m, cur).values
@@ -188,7 +192,7 @@ def chain_outliers(w: pd.DataFrame, opt_terms: pd.DataFrame) -> tuple[pd.Series,
 
 def _wide(cur: pd.DataFrame, index: list[str], fields: dict[str, str]) -> pd.DataFrame:
     w = cur[cur.field.isin(fields)].pivot_table(index=index, columns="field", values="value", aggfunc="first").reset_index()
-    c = cur[cur.field.isin(fields)].groupby(index).corrected.any().reset_index()
+    c = cur[cur.field.isin(fields)].groupby(index).agg(corrected=("corrected", "any"), revised=("revised", "max")).reset_index()
     return w.merge(c, on=index).rename(columns=fields)
 
 
@@ -205,7 +209,8 @@ def _map(cur: pd.DataFrame, xref: pd.DataFrame, symbol: pd.Series | None = None)
     return pd.Series(out.values, index=cur.index)
 
 
-def build(root: Path, u: dict[str, pd.DataFrame], cleaner: Cleaner | None = None) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+def build(root: Path, u: dict[str, pd.DataFrame], cleaner: Cleaner | None = None, listed: bool = True) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    """Raw -> canonical tables and the fix log. listed=False skips the exchange files (the first-print build needs only SNAP)."""
     c = cleaner or Cleaner(root)
     xref = u["xref"]
     t: dict[str, list[pd.DataFrame]] = {k: [] for k in TABLES}
@@ -260,7 +265,7 @@ def build(root: Path, u: dict[str, pd.DataFrame], cleaner: Cleaner | None = None
     t["bond_eod"].append(w.assign(date=w.value_date, instrument_id=_map(w, xref), dirty_price=w.clean_price + w.accrued))
     # listed derivatives
     for src, ds in EXCHANGE:
-        if not (root / src / ds).exists():
+        if not listed or not (root / src / ds).exists():
             continue
         cur = c.clean(src, ds, outlier_fields=[])   # chains are checked cross-sectionally below; futures by time series
         cur = cur.assign(instrument_id=_map(cur, xref))
@@ -287,6 +292,8 @@ def build(root: Path, u: dict[str, pd.DataFrame], cleaner: Cleaner | None = None
 
     out = {}
     for name, parts in t.items():
+        if not any(len(p) for p in parts):
+            continue
         df = pd.concat([p for p in parts if len(p)], ignore_index=True)
         idcol = {"rate_fixings": "index_id", "curve_quotes": "curve_id"}.get(name, "underlying_id" if name in ("vol_surface", "implied_dividends") else "instrument_id")
         unmapped = df[idcol].isna()
@@ -298,7 +305,40 @@ def build(root: Path, u: dict[str, pd.DataFrame], cleaner: Cleaner | None = None
     return out, fixes
 
 
-def write(tables: dict[str, pd.DataFrame], fixes: pd.DataFrame, out: Path) -> None:
+# ------------------------------------------------------------------ point in time (decision A3)
+SNAP = ("curve_quotes", "bond_eod", "index_eod", "fx_eod", "rate_fixings", "implied_dividends", "vol_surface")   # what a Snapshot reads
+CORRECTIONS = (Term("table", "string", "", "Canonical table"), Term("key", "string", "", "Key columns joined by |, dates as YYYY-MM-DD"),
+               Term("column", "string", "", "Value column that was corrected"), Term("first_print", "float64", "", "Value before the correction; empty if the key had no first print", required=False),
+               Term("final", "float64", "", "Value after the correction"), Term("revised", "date", "", "Date the correction was published"))
+
+
+def key_str(df: pd.DataFrame, key) -> pd.Series:
+    parts = [pd.to_datetime(df[k]).dt.strftime("%Y-%m-%d") if k in ("date", "published") else df[k].astype(str) for k in key]
+    return parts[0].str.cat(parts[1:], sep="|") if len(parts) > 1 else parts[0]
+
+
+def corrections(final: dict[str, pd.DataFrame], first: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """What each correction changed: the corrected rows of the final tables against the same keys in a first-print build."""
+    out = []
+    for name in SNAP:
+        key = list(TABLES[name]["key"])
+        F = final[name]
+        F = F[F.corrected]
+        if F.empty:
+            continue
+        cols = [t.name for t in TABLES[name]["terms"] if t.dtype == "float64" and t.name not in key]
+        m = F.merge(first[name][key + cols], on=key, how="left", suffixes=("", "__first"))
+        ks = key_str(m, key)
+        for c in cols:
+            a, b = m[c], m[c + "__first"]
+            d = ~((a == b) | (a.isna() & b.isna()))
+            out.append(pd.DataFrame(dict(table=name, key=ks[d].values, column=c, first_print=b[d].values, final=a[d].values, revised=m.revised[d].values)))
+    return pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=[t.name for t in CORRECTIONS])
+
+
+def write(tables: dict[str, pd.DataFrame], fixes: pd.DataFrame, out: Path, corr: pd.DataFrame | None = None) -> None:
+    if corr is not None:
+        io.write_table(corr, CORRECTIONS, out / "quality" / "corrections.parquet")
     for name, df in tables.items():
         spec = TABLES[name]
         p = out / "market" / (name if spec["partition"] else f"{name}.parquet")
@@ -306,8 +346,11 @@ def write(tables: dict[str, pd.DataFrame], fixes: pd.DataFrame, out: Path) -> No
     io.write_table(fixes, FIXES, out / "quality" / "fixes.parquet")
 
 
-def load(out: Path | str, table: str, start=None, end=None, columns=None) -> pd.DataFrame:
-    """Read a canonical market table, optionally between two dates (partition pruning on year)."""
+def load(out: Path | str, table: str, start=None, end=None, columns=None, as_of=None) -> pd.DataFrame:
+    """Read a canonical market table, optionally between two dates (partition pruning on year).
+
+    as_of (A3, SNAP tables, all columns): the table as it stood at the end of that day: nothing dated or published after it, and a
+    value corrected after it has its first print back (a key with no first print is dropped). Without as_of, the final data."""
     import pyarrow.dataset as pads
     spec = TABLES[table]
     p = Path(out) / "market" / (table if spec["partition"] else f"{table}.parquet")
@@ -320,4 +363,25 @@ def load(out: Path | str, table: str, start=None, end=None, columns=None) -> pd.
     df = io.read_table(p, columns=columns, filters=f)
     if "date" in df:
         df["date"] = pd.to_datetime(df.date)
-    return df
+    return df if as_of is None else _as_of(Path(out), table, df, pd.Timestamp(as_of).normalize())
+
+
+def _as_of(out: Path, table: str, df: pd.DataFrame, as_of: pd.Timestamp) -> pd.DataFrame:
+    if table not in SNAP:
+        raise ValueError(f"{table} has no point-in-time view; as_of works on {SNAP}")
+    df = df[df.date <= as_of]
+    if table == "rate_fixings":
+        df = df[pd.to_datetime(df.published) <= as_of]
+    cor = io.read_table(out / "quality" / "corrections.parquet")
+    cor = cor[(cor.table == table) & (pd.to_datetime(cor.revised) > as_of)]
+    if cor.empty:
+        return df
+    df = df.copy()
+    ks = key_str(df, TABLES[table]["key"])
+    for c, g in cor.groupby("column"):
+        first = g.set_index("key").first_print
+        hit = ks.isin(first.index).values
+        if hit.any():
+            df.loc[hit, c] = ks[hit].map(first).astype(float).values
+    nofirst = cor[cor.first_print.isna()].key
+    return df[~ks.isin(nofirst).values]

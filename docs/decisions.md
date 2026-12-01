@@ -54,17 +54,17 @@ Data: vendor grid of 9 tenors (1W to 2Y) × 16 moneyness points (60% to 140%) pe
 
 **D1.13 Model parameters under a shocked surface**
 
-Barrier and vol swap are decided (M1, M2 on the decisions board). Basket model for V1: correlated GBM with each asset's vol at one strike (2026-12-01; a richer basket model is V2.5). Open: the correlation estimator (D7.4).
+Barrier and vol swap are decided (M1, M2 on the decisions board). Basket model for V1: correlated GBM with each asset's vol at one strike (2026-12-01; a richer basket model is V2.5). Correlation estimator: decided P4.
 
 | Instrument | Option A (exact, costly) | Option B (recommended) |
 |---|---|---|
-| Basket | Re-estimate correlation per scenario | Marginals from the shocked surfaces, correlation fixed (D7.4) |
+| Basket | Re-estimate correlation per scenario | Marginals from the shocked surfaces, correlation fixed (P4) |
 
 ### 1.6 FX
 
 Data: EURSEK, USDSEK, EURUSD (ECB reference and a snapshot feed).
-Shock: log returns. Shock **EURSEK and USDSEK** and derive EURUSD so the triangle holds exactly. No FX options in the book, so no FX vol.
-To decide: which fixing is the NAV FX (ECB reference at 14:15 CET vs the end-of-day snapshot). This matters for the explain; the timing mismatch creates residual.
+Shocked pairs: decided R5. No FX options in the book, so no FX vol.
+NAV FX: the ECB reference, decided R10; the check against the snapshot is V2.12.
 
 ### 1.7 Filtering and FHS
 
@@ -84,8 +84,8 @@ Recommendation: **EWMA in V1 for every factor, GARCH(1,1) fitted alongside as a 
 
 - Warm-up: start the filter at the beginning of the data (2021); the lookback is decided (R1).
 - Cross-sectional: same-day residual vectors keep the correlation of the standardised residuals. Per-factor rescaling can kink a curve when neighbouring pillars have different $\hat\sigma$. Check smoothness; the fallback is to filter PCA factors instead.
-- Holidays: Swedish, US and TARGET calendars differ. Options: (a) union business-day grid, a missing day carries the move to the next open day; (b) zero change on closed days. Recommendation: **(a)**.
-- Horizon: 1 day. 10 days by $\sqrt{10}$ scaling (simple, wrong under mean reversion) or overlapping 10-day changes (autocorrelated). Recommendation: **1 day only in V1**.
+- Holidays: decided R6.
+- Horizon: decided R9.
 - Plain historical simulation (no filtering) always reported next to FHS. That comparison is the main thing the risk page teaches.
 
 ---
@@ -108,16 +108,7 @@ All open items in SPEC §B1. These block both the risk and the NAV stages.
 
 ## 4. Conventions
 
-Written in-house (no QuantLib). Scope to decide:
-
-| Item | Proposal |
-|---|---|
-| Day counts | ACT/360, ACT/365F, 30/360, ACT/ACT ICMA (bonds) |
-| Calendars | Existing `calendars.py` (TARGET, US, SE) plus joint calendars |
-| Roll conventions | Following, modified following, end of month |
-| Schedules | Backward from maturity, short front stub |
-| Market conventions | OIS: ACT/360 annual both legs, T+2, payment lag. EURIBOR 6M swap: fixed 30/360 annual, float ACT/360 semi-annual. STIBOR 3M swap: fixed 30/360 annual, float ACT/360 quarterly |
-| Tests | Hand-checked schedules and year fractions; the conventions are the most common silent error source |
+Moved to the board: A5 (real conventions, generator updated) and A7 (the conventions table).
 
 ## 7. Models and pricing
 
@@ -126,7 +117,6 @@ Written in-house (no QuantLib). Scope to decide:
 | D7.1 Production vs benchmark per instrument | See SPEC §B7 | BS for vanillas, SLV for the barrier (BS closed form as the benchmark), Bergomi for the vol swap ($\sqrt{K_{var}}$ minus a convexity term as the benchmark), replication for the var swap |
 | D7.2 SLV | Heston-type SV with a leverage function (particle method, Guyon & Henry-Labordère), or local vol only | SLV with fixed SV parameters and mixing fraction; local vol as the comparison |
 | D7.3 Bergomi | 2-factor (matches the generator) or 1-factor | 2-factor, parameters from historical estimation (vol of vol from the $\theta$ history) |
-| D7.4 Basket correlation | Historical (window, EWMA), shrinkage, PSD fix | 250-day EWMA of log returns, PSD fix by eigenvalue clipping; held fixed in scenarios |
 | D7.5 Monte Carlo | Paths, seed, common random numbers across scenarios | Fixed seed and CRN across scenarios and bumps (otherwise noise swamps the P&L) |
 | D7.6 Greeks | Analytic (BS), bump and reval, pathwise / likelihood ratio | Analytic where available, central bumps elsewhere; barrier: larger bumps near the barrier |
 | D7.7 Var swap replication | Strike grid, wings, cap | Integrate the SVI-JW smile (S1) over a wide strike range, no cap; report the share of the strike from outside 60-140% |
@@ -135,8 +125,6 @@ Written in-house (no QuantLib). Scope to decide:
 
 | Decision | Options | Recommendation |
 |---|---|---|
-| Rebuild vs shift | Rebuild curves and surfaces per scenario, or shift built objects | Rebuild |
-| Time | Instantaneous shocks, or a 1-day roll in each scenario | Instantaneous for VaR; carry handled in the explain |
 | Output | P&L matrix [scenario × instrument], stored | Yes, plus base values and per-factor-group revals for the explain |
 | Performance | ~10 positions × about 1,250 weighted scenarios (R1); the Monte Carlo instruments and the per-scenario SLV calibration (M1) dominate | Vectorise across scenarios; reduce paths only where the standard error report allows |
 
@@ -146,7 +134,6 @@ Headline, weighting, Taylor column and contributions: decided R3. Backtest: deci
 
 | Decision | Options | Recommendation |
 |---|---|---|
-| Sensitivities | DV01 parallel + key rate, delta, gamma, vega buckets, FX delta, basket correlation, vanna / volga | All but vanna / volga |
 | Stress scenarios | Historical windows outside the lookback, or none | The worst 10-day window in the 5-year history, as one stress |
 
 ## 10. NAV and P&L explain
@@ -165,7 +152,6 @@ Headline, weighting, Taylor column and contributions: decided R3. Backtest: deci
 
 | Decision | Options | Recommendation |
 |---|---|---|
-| Pages | One page with tabs, or one page per stage | One page per stage, shared style module extracted from the market data monitor |
 | Refresh | One script builds everything from a snapshot | Yes, `scripts/build_all.py` |
 | Validation | Pricer tests vs closed forms, curve reprice < 0.01 bp, Monte Carlo standard error, analytic vs bump greeks, explain residual, generator truth recovery | All, in pytest; truth recovery tests run against `data/_generator_truth` |
 | CI | GitHub Actions on a small generator config | Yes, once the generator has a small config |

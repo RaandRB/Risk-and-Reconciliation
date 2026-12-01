@@ -1,13 +1,11 @@
-# Decision board source. Rendered live on the dashboard's Decisions tab by scripts/dashboard.py (served by scripts/board.py).
-# Each decision: id, group, stakes (judgment | default), title, question, why, context[], fig?, options[], rec, rec_why,
-# links[], depends[], status, choice (option key once decided), challenge[] (independent reviewer's points).
-# status: draft (title, question, why only; from /scope) -> open (options and rec; from /research) -> decided (from /record).
-# Card ids are the group's prefix plus a number (C2 is a curves card); SPEC sections are cited with a section sign (§B8).
-# Decided cards also get supersedes[] (phrases the decision makes wrong anywhere) and touches[] (SPEC sections, §B8, that cite it);
-# tests/test_docs_consistency.py enforces both.
-# Text is HTML; TeX inside \( \) is rendered by KaTeX; {{path:fmt}} is filled from the curves page's computed numbers.
+# Decision board source, rendered by the workbench dashboard (see the plugin README for the card fields and the status flow).
+# Project extras: card text may use {{path:fmt}}, filled from data/board_numbers.json (scripts/export_board_numbers.py, after the curves build);
+# figs are SVG files in reports/board_figs/. Decided cards also get supersedes[] and touches[] (SPEC sections, §B8); `workbench check` enforces both.
 
 board:
+  later: V2
+  numbers: data/board_numbers.json
+  css: docs/board.css
   title: "Stage 2: risk dashboard"
   lede: >-
     Curves, surfaces and the vol scenario choices are decided. The proposed questions below (2026-12-01) are what still
@@ -86,7 +84,7 @@ decisions:
       Rate curves and the forward are rebuilt from shocked quotes in every scenario, while the vol scenarios need the
       <em>history</em> of daily grids (one SVI-JW fit per day over 5 years) and never refit in a scenario. One design must serve both.
     context:
-      - The SVI-JW fit takes about {{vs.t_fit_ms:.0f}} ms per index and day ({{vs.t_all_min:.0f}} min for the {{vs.n_days}}-day history); the OIS bootstrap with {{n_pillars}} pillars is milliseconds.
+      - The SVI-JW fit takes about {{vs.t_fit_ms:.0f}} ms per index and day ({{vs.t_all_min:.0f}} min for the {{vs.n_days}}-day history); the OIS curve fit with {{n_pillars}} pillars takes {{ois_fit_ms:.0f}} ms.
       - "Vol scenarios shock today's sticky-moneyness grid by principal-component scores of daily grid changes, so the grid history \\(W_d\\) has to exist before scenarios can run; the vol fit runs once per day, never per scenario."
     options:
       - key: a
@@ -237,9 +235,9 @@ decisions:
       Forwards are the derivative of the curve, so interpolation decides what the forward curve looks like and
       how far a single quote bump spreads. That feeds IRS floating legs, key-rate DV01 and the shock smoothness check.
     context:
-      - "Bump the 10Y quote by 1 bp: with log-linear DF the forward moves {{loc.flat_in:.1f}} bp between 7Y and 12Y and {{loc.flat_out:.3f}} bp elsewhere. With a cubic spline it moves {{loc.spl_in:.1f}} bp locally but also {{loc.spl_mid:.1f}} bp at 2Y to 7Y and {{loc.spl_long:.1f}} bp beyond 12Y (second chart)."
-      - "Monotone convex is not built yet, so the charts show log-linear DF and the cubic spline."
-    figs: [ois_fit, ois_local]
+      - "Bump the 10Y quote by 1 bp: with log-linear DF the forward moves {{loc.flat_in:.1f}} bp between 7Y and 12Y and {{loc.flat_out:.3f}} bp elsewhere. With monotone convex it moves {{loc.mc_in:.1f}} bp locally, and at most {{loc.mc_mid:.1f}} bp at 2Y to 7Y and {{loc.mc_long:.1f}} bp beyond 12Y (second chart)."
+      - "Built in Stage 2 part 1 (curves/interp.py); the charts show log-linear DF and monotone convex."
+    figs: [reports/board_figs/ois_fit.svg, reports/board_figs/ois_local.svg]
     fig_caps: ["EUR ESTR instantaneous forward, %", "Forward change after a 1 bp bump of the 10Y quote, bp"]
     options:
       - key: a
@@ -248,7 +246,7 @@ decisions:
         leads_to: Fully local and robust; sawtooth forwards misprice floating legs between pillars.
       - key: b
         label: Cubic spline on zeros
-        what: What the explainer uses now.
+        what: What the explainer used before Stage 2.
         leads_to: Smooth forwards; a bump rings across the curve, so key-rate DV01 leaks into other buckets.
       - key: c
         label: Monotone convex (Hagan-West)
@@ -296,7 +294,7 @@ decisions:
     context:
       - "Not built yet: the explainer still shows the government-minus-OIS gap per maturity."
       - A bond issued inside the window has a short Z-spread history; the fallback is the government-curve spread change at the same maturity.
-    figs: [govt]
+    figs: [reports/board_figs/govt.svg]
     fig_caps: ["Government minus OIS at 10Y, bp"]
     options:
       - key: a
@@ -327,7 +325,7 @@ decisions:
     why: This fixes the curve API. If scenarios shock quotes, every curve must be buildable from quotes alone.
     context:
       - "Level, slope and curvature explain {{pca3:.1f}}% of daily EUR ESTR changes; the generator is Nelson-Siegel, so a factor model would look unrealistically good here."
-    figs: [ois_pca]
+    figs: [reports/board_figs/ois_pca.svg]
     fig_caps: ["Principal components of daily EUR ESTR par quote changes"]
     options:
       - key: a
@@ -357,7 +355,7 @@ decisions:
     why: The surface is fitted in \(k=\ln K/F\), so a wrong forward shows up as skew.
     context:
       - "On this data the dividend-implied yield is {{q_div_1y:.2f}}% at 1Y against a true continuous yield of {{q_true:.2f}}%; futures imply {{q_fut_lo:.2f}}% to {{q_fut_hi:.2f}}%."
-    figs: [eq_fwd]
+    figs: [reports/board_figs/eq_fwd.svg]
     fig_caps: ["SX5E forward"]
     options:
       - key: a
@@ -416,7 +414,7 @@ decisions:
     context:
       - "Today SVI-JW gives RMSE {{fit.rmse_bp:.1f}} bp against the quotes, eSSVI {{fit_essvi.rmse_bp:.1f}} bp. Against the generator's true vols: SVI-JW {{truth_rmse_jw:.1f}} bp, eSSVI {{truth_rmse_es:.1f}} bp. The generator's smiles are real SPX shapes (raw option quotes, one day's smiles per simulated day), which a shared-η, γ eSSVI cannot follow across expiries; SVI-JW fits each expiry freely. Part of SVI-JW's remaining error is the vendor's 0.4% relative quote noise."
       - Five numbers per expiry cannot follow a real smile within the quote noise (about {{noise_bp:.0f}} bp). An arbitrage-free spline correction on top of SVI-JW was built, tested and removed on 2026-11-30 for simplicity; failing daily and scenario grids get the smallest vega-weighted repair instead (M1).
-    figs: [jw_psi]
+    figs: [reports/board_figs/jw_psi.svg]
     fig_caps: ["Fitted ATM skew per expiry against the generator"]
     options:
       - key: a
@@ -456,7 +454,7 @@ decisions:
     context:
       - "Three principal components explain {{vol_pca3:.0f}}% of daily grid changes, so a PCA would drop about {{vol_pca_rest:.0f}}% of the moves, mostly index-specific."
       - "SVI-JW has 5 parameters per expiry, 45 per index; the decided grid instead gives 125 nodes compressed to the PCA scores that together explain {{vs.var_target:.0f}}% of daily variance, at most {{vs.npc_max}} (today {{vs.npc}}, residual {{vs.res_share:.1f}}%)."
-    figs: [vol_pca]
+    figs: [reports/board_figs/vol_pca.svg]
     fig_caps: ["Principal components of daily vol grid changes"]
     options:
       - key: a
@@ -499,7 +497,7 @@ decisions:
     why: Weights decide where the fit is good. Vega weighting stops far wings from dominating.
     context:
       - "Current fit: {{n_quotes}} vendor grid quotes, RMSE {{fit.rmse_bp:.1f}} bp for SVI-JW, against injected quote noise of about {{noise_bp:.0f}} bp. Each slice is fitted on its own, equally weighted in vol, not by vega."
-    figs: [ssvi_fit]
+    figs: [reports/board_figs/ssvi_fit.svg]
     fig_caps: ["SX5E SVI-JW fit to the vendor grid"]
     options:
       - key: a
@@ -523,7 +521,7 @@ decisions:
     why: A surface with negative density breaks local vol (SLV) and the variance swap replication.
     context:
       - "Today: minimum \\(g(k)\\) {{fit.g_min:.3f}} inside the quotes, neighbouring slices crossing inside the quotes: {{fit.n_cross}}. Both are measured on dense strikes between the quotes and logged, not enforced: over the history SVI-JW fails one of them on {{vs.fit_fail}} of {{vs.n_days}} days (negative density {{vs.fail_by.0}}, crossing {{vs.fail_by.1}}). Outside the quotes wings are extrapolated with slopes capped at 2 and slices lifted to a running maximum in T. Today {{vs.n_bad}} of {{vs.n_sc}} scenario grids fail the static call-price check (decreasing and convex in strike, above intrinsic, not falling in T), and {{vs.grid_fail}} of the {{vs.n_days}} historical daily grids do; each gets the smallest vega-weighted repair (M1)."
-    figs: [density]
+    figs: [reports/board_figs/density.svg]
     fig_caps: ["Implied risk-neutral density"]
     options:
       - key: a
@@ -546,7 +544,7 @@ decisions:
     why: Decides delta for every option and the spot-vol behaviour in scenarios.
     context:
       - "A 3M skew of {{skew3m:.2f}} means sticky moneyness raises vol by {{sticky_up:.1f}} vol points more than sticky strike in the chart's down move."
-    figs: [sticky]
+    figs: [reports/board_figs/sticky.svg]
     fig_caps: ["Sticky strike vs sticky moneyness"]
     options:
       - key: a
@@ -740,6 +738,53 @@ decisions:
         leads_to: A change in code can silently disagree with the text.
     rec: a
     rec_why: Small change, and it closes the last gap in the page-equals-code rule.
+
+  - id: A7
+    status: decided
+    choice: "a, the decisions §4 table (2026-12-01)"
+    supersedes: ["1/252 (v1)", "Curve day count: v1 uses 1/252"]
+    touches: [§B3]
+    group: arch
+    stakes: default
+    added: 2026-12-01
+    title: Conventions table
+    question: Which day counts, calendars, lags, frequencies and rolls does each quoted instrument use?
+    why: >-
+      A5 decided real conventions with the generator updated to match; this card fixes which ones. Every par quote,
+      bond price and DV01 is computed with them, and the stage 2 part 1 build writes them into the generator.
+    options:
+      - key: a
+        label: The decisions §4 table
+        what: >-
+          OIS (ESTR, SOFR, SWESTR): ACT/360 annual both legs, T+2, payment lag. EURIBOR 6M swap: fixed 30/360 annual,
+          float ACT/360 semi-annual. STIBOR 3M swap: fixed 30/360 annual, float ACT/360 quarterly. Bonds ACT/ACT ICMA.
+          Schedules backward from maturity with a short front stub; modified following. Calendars TARGET, US, SE and
+          joint calendars.
+        leads_to: Desk-standard conventions; the generator and the curve fit share one definition of each quote.
+    rec: a
+    rec_why: The recommendation in decisions §4, which the stage 2 design assumed.
+    depends: [A5]
+
+  - id: A8
+    status: decided
+    choice: "a, One page per stage, shared style module (2026-12-01, accepted as recommended)"
+    supersedes: []
+    touches: [§B11]
+    group: arch
+    stakes: default
+    added: 2026-12-01
+    title: Pages and style
+    question: One dashboard page with tabs, or one page per stage, and how do the pages share a look?
+    why: >-
+      Stage 2 part 9 builds the risk page; without this it either grows the curves page or copies its styling.
+    options:
+      - key: a
+        label: One page per stage, shared style module
+        what: >-
+          One self-contained HTML page per stage. A shared style module, taken from the market data monitor and the curves page, gives every page the same look and theme handling.
+        leads_to: Pages stay small and buildable on their own; styling lives once.
+    rec: a
+    rec_why: The recommendation in decisions.md (§11), which the stage 2 design assumed; accepted without research on 2026-12-01.
 
   - id: B1
     status: decided
@@ -1065,6 +1110,28 @@ decisions:
         Missing option: fix \(\nu\) and the shape at reviewed values, run the estimator quarterly as a monitor, re-estimate only when the Bergomi-vs-\(\sqrt{K_{\text{var}}}\) reserve moves beyond a stated tolerance. Fits M2's "slow estimate, not a factor" and avoids NAV jumps from estimation noise.
     depends: [M2]
 
+  - id: P4
+    status: decided
+    choice: "a, 250-day EWMA, eigenvalue clipping, fixed in scenarios (2026-12-01, accepted as recommended)"
+    supersedes: []
+    touches: [§B6]
+    group: pricing
+    stakes: default
+    added: 2026-12-01
+    title: Basket correlation estimator
+    question: How is the basket correlation matrix estimated, and does it move in scenarios?
+    why: >-
+      The basket pricer (stage 2 part 3) needs one correlation matrix; the estimator and its PSD fix change the price and the correlation sensitivity.
+    options:
+      - key: a
+        label: 250-day EWMA, eigenvalue clipping, fixed in scenarios
+        what: >-
+          Correlation of daily log returns by a 250-day EWMA, made positive semi-definite by clipping negative eigenvalues; held fixed across scenarios.
+        leads_to: A stable matrix and no per-scenario estimation; correlation risk shows only as a sensitivity.
+    rec: a
+    rec_why: The recommendation in decisions.md (D7.4), which the stage 2 design assumed; accepted without research on 2026-12-01.
+    depends: [B1]
+
   - id: R3
     status: decided
     choice: "b, 97.5% ES headline, 99% VaR beside it (2026-12-01)"
@@ -1220,3 +1287,152 @@ decisions:
       - >-
         Verdict: a's logic survives as the core, but it should not be recorded without the proxy-on-all-days hybrid, a measured P2 run time, and the tail-rate target and ES test under the stress blend.
     depends: [R3, P2]
+
+  - id: R5
+    status: decided
+    choice: "a, Shock EURSEK and USDSEK, derive EURUSD (2026-12-01, accepted as recommended)"
+    supersedes: []
+    touches: [§B8]
+    group: risk
+    stakes: default
+    added: 2026-12-01
+    title: FX shock factors
+    question: Which FX rates are shocked, and how is the triangle kept consistent?
+    why: >-
+      Shocking all three pairs breaks the triangle; the scenario engine (stage 2 part 5) needs to know which two are factors.
+    options:
+      - key: a
+        label: Shock EURSEK and USDSEK, derive EURUSD
+        what: >-
+          EURSEK and USDSEK are risk factors, shocked by log returns; EURUSD is derived so the triangle holds exactly. Which fixing is the NAV FX is a separate question, still open.
+        leads_to: Two FX factors against SEK, the base currency; no triangulation error in scenarios.
+    rec: a
+    rec_why: The recommendation in decisions.md (§1.6), which the stage 2 design assumed; accepted without research on 2026-12-01.
+
+  - id: R6
+    status: decided
+    choice: "a, Union business-day grid (2026-12-01, accepted as recommended)"
+    supersedes: []
+    touches: [§B8]
+    group: risk
+    stakes: default
+    added: 2026-12-01
+    title: Holidays in the scenario grid
+    question: How do factors from Swedish, US and TARGET calendars line up on one scenario day?
+    why: >-
+      Joint draws need every factor on the same day; a closed market either loses or invents a move.
+    options:
+      - key: a
+        label: Union business-day grid
+        what: >-
+          One grid of the union of business days. A market closed on a grid day shows no move that day and carries its move to its next open day.
+        leads_to: Every scenario day has every factor; no move is lost, at the cost of a delayed move after a local holiday.
+    rec: a
+    rec_why: The recommendation in decisions.md (§1.7 D1.15), which the stage 2 design assumed; accepted without research on 2026-12-01.
+
+  - id: R7
+    status: decided
+    choice: "a, Rebuild per scenario, instantaneous shocks (2026-12-01, accepted as recommended)"
+    supersedes: []
+    touches: [§B9]
+    group: risk
+    stakes: default
+    added: 2026-12-01
+    title: Revaluation, rebuild and timing
+    question: Are curves and surfaces rebuilt from shocked quotes in each scenario, and do scenarios include a roll of time?
+    why: >-
+      Decides what the revaluation engine (stage 2 part 6) calls per scenario and whether VaR includes carry.
+    options:
+      - key: a
+        label: Rebuild per scenario, instantaneous shocks
+        what: >-
+          Each scenario rebuilds curves and surfaces from shocked inputs and reprices at today's date: instantaneous shocks, no 1-day roll. Carry is handled in the explain.
+        leads_to: One build path for base and scenarios; VaR measures market moves only.
+    rec: a
+    rec_why: The recommendation in decisions.md (§8), which the stage 2 design assumed; accepted without research on 2026-12-01.
+
+  - id: R8
+    status: decided
+    choice: "a, All but vanna and volga (2026-12-01, accepted as recommended)"
+    supersedes: []
+    touches: [§A3]
+    group: risk
+    stakes: default
+    added: 2026-12-01
+    title: Sensitivity set
+    question: Which sensitivities does the risk page report?
+    why: >-
+      Stage 2 part 7 computes them; each one is a bump set per instrument.
+    options:
+      - key: a
+        label: All but vanna and volga
+        what: >-
+          DV01 parallel and key-rate, delta, gamma, vega buckets, FX delta and basket correlation sensitivity; no vanna or volga. The vega bucket definition is still open.
+        leads_to: The usual desk ladder; the cross greeks are left out.
+    rec: a
+    rec_why: The recommendation in decisions.md (§9), which the stage 2 design assumed; accepted without research on 2026-12-01.
+
+  - id: R9
+    status: decided
+    choice: "a, 1 day and 5 days, block FHS, a distribution plot for each (2026-12-01, chosen by the user)"
+    supersedes: []
+    touches: [§A3]
+    group: risk
+    stakes: default
+    added: 2026-12-01
+    title: Risk horizon
+    question: Over which horizons are VaR and ES reported, and how is a multi-day scenario built?
+    why: >-
+      Stage 2 part 5 builds the scenarios once per horizon; the scaling method decides whether mean reversion and vol clustering show up.
+    options:
+      - key: a
+        label: 1 day and 5 days, block FHS, a distribution plot for each
+        what: >-
+          VaR and ES at 1 day and at 5 days. A 5-day scenario is a block of 5 consecutive filtered days carried along the EWMA vol path (block FHS, every overlapping block, R1 weights); no square-root-of-time scaling. The risk page plots the weighted P&amp;L distribution of each horizon as a bar chart with the VaR and ES marked. The backtest stays 1-day.
+        leads_to: Two full scenario sets and two P&amp;L matrices; the 1-day numbers stay the headline (R3).
+    rec: a
+    rec_why: The user's choice (2026-12-01) between decisions.md's 1 day only and the brief's 1 day plus H-day by block FHS, with H = 5.
+    depends: [R1, R3]
+
+  - id: R10
+    status: decided
+    choice: "a, ECB reference rate (2026-12-01, chosen by the user)"
+    supersedes: []
+    touches: [§B8]
+    group: risk
+    stakes: default
+    added: 2026-12-01
+    title: NAV FX fixing
+    question: Which FX fixing converts foreign positions into SEK for the NAV?
+    why: >-
+      The ECB reference (14:15 CET) and the end-of-day snapshot differ in time; the gap shows up as residual in the explain.
+    options:
+      - key: a
+        label: ECB reference rate
+        what: >-
+          The NAV converts with the ECB reference rate. Checking it against the end-of-day snapshot, and the size of the timing residual it creates, is V2.12.
+        leads_to: A published, reproducible fixing; a known timing mismatch with the 15:00 market snapshot.
+    rec: a
+    rec_why: The user's choice (2026-12-01); decisions.md gave the two options without a recommendation.
+
+  - id: R11
+    status: decided
+    choice: "a, By expiry and by strike (2026-12-01, chosen by the user)"
+    supersedes: []
+    touches: [§A3]
+    group: risk
+    stakes: default
+    added: 2026-12-01
+    title: Vega buckets
+    question: How are vega sensitivities bucketed?
+    why: >-
+      Stage 2 part 7 bumps one bucket at a time; the buckets decide how many revaluations it costs and what the ladder shows.
+    options:
+      - key: a
+        label: By expiry and by strike
+        what: >-
+          A vega ladder on the surface grid: one bucket per grid tenor and moneyness band, so vega is shown both by expiry and by strike.
+        leads_to: The full term and smile picture; more bumps than an expiry-only ladder.
+    rec: a
+    rec_why: The user's choice (2026-12-01); it matches the brief's part 7 (grid tenor by moneyness band).
+    depends: [R8]

@@ -32,8 +32,8 @@
 | ------------------------- | --------------- |
 | Base currency             | SEK             |
 | Valuation time / snapshot | 15:00 GMT+1    |
-| Calendar(s)               | Swedish         |
-| Day count per instrument  | 1/252 (v1)      |
+| Calendar(s)               | TARGET, US, Swedish, joint (decided A7) |
+| Day count per instrument  | per instrument (decided A7) |
 | Rates unit                | decimal / bp    |
 | Sign: position            | +long / −short |
 | Sign: P&L                 | positive = gain |
@@ -99,15 +99,16 @@ What the view shows: an exact, additive explanation of the change from NAV_{t-1}
 What the view shows: VaR/ES, sensitivities, and the risk contribution of each instrument and instrument type.
 
 - [x] Headline (decided R3, 2026-12-01): 97.5% ES plus the residual add-on is the headline charge, 99% VaR beside it, 1-day horizon; ES97.5/ES99 and the day-over-day jitter of each reported
-- [ ] Longer horizons (is 10d done by sqrt(10) scaling or overlapping windows?)
+- [x] Horizons (decided R9): VaR and ES at 1 day and 5 days, the 5-day scenarios by block FHS (overlapping 5-day blocks along the EWMA vol path); the backtest stays 1-day
 - [ ] Historical scenario weighting: equal weight, or age-weighted (BRW) / vol-scaled (FHS)?
 - [x] Full revaluation is the headline; plain HS beside FHS and a delta-gamma-vega VaR as comparison columns (decided R3)
 - [x] Contributions: Euler from ES97.5, each instrument's weighted mean P&L over the tail scenarios (decided R3)
-- [ ] Sensitivity set: DV01 (parallel and key-rate buckets), delta, gamma, vega (bucketed by expiry/strike?), FX delta, correlation sensitivity for basket options, vanna/volga?
+- [x] Sensitivity set (decided R8): DV01 (parallel and key-rate buckets), delta, gamma, vega buckets, FX delta, basket correlation sensitivity; no vanna or volga
+- [x] Vega buckets (decided R11): one per grid tenor and moneyness band, by expiry and by strike
 - [ ] Bump sizes and method: absolute or relative bumps, central differences, smile behaviour (sticky strike or sticky moneyness)
 - [ ] Stress scenarios on top of the historical ones (e.g. 2008, 2020 Covid, 2022 rates)?
 - [x] Backtesting (decided R4, 2026-12-01): the full engine on the 232 window days with a full lookback, and a cheap proxy (frozen leverage or closed-form BS barrier, book held constant) on every historical day with a full lookback, proxy minus full engine reported on the overlap; Kupiec at 99% and 97.5% with Christoffersen, an ES test (Acerbi-Szekely), the expected exception rate computed for R1's stress blend; a per-factor FHS backtest beside it; exceedance plot
-- [ ] Charts: P&L distribution histogram with VaR/ES markers, contribution bars, sensitivity ladders
+- [ ] Charts: P&L distribution as a bar chart with VaR/ES markers, one per horizon (R9); contribution bars, sensitivity ladders
 
 ---
 
@@ -336,7 +337,7 @@ On the current data, every injected fat-finger print is caught. About 98% of the
 - [x] Curve shocks (decided C6): day h's par quote changes in absolute bp, FHS-rescaled, then re-bootstrap; IBOR quotes take the same day, so the basis moves as it did
 - [x] Equity forward (decided C7): discrete dividends from implied dividend points per calendar year with a monthly profile; futures as a check
 - [x] Dividend shock (decided C8): own factor, relative change of the implied points per year, drawn on the same day as spot
-- [ ] Curve day count: v1 uses 1/252; when do we switch to ACT/360, 30/360 per leg?
+- [x] Conventions table (decided A7, 2026-12-01): OIS ACT/360 annual both legs, T+2, payment lag; EURIBOR 6M fixed 30/360 annual, float ACT/360 semi-annual; STIBOR 3M fixed 30/360 annual, float ACT/360 quarterly; bonds ACT/ACT ICMA; schedules backward from maturity with a short front stub; modified following
 - [ ] Library: QuantLib vs. own implementation
 
 ## §B4. Vol surfaces
@@ -376,8 +377,7 @@ Each model has an instrument that actually needs it (decided):
 
 - [ ] Purpose: basket option pricing
 - [x] Choice (V1): correlated GBM with each asset's vol at one strike and a constant correlation matrix; the board question on basket correlation was dropped on 2026-12-01 in favour of this. Richer basket models: V2.5
-- [ ] Correlation estimation: historical window (length, EWMA?), shrinkage, PSD fix
-- [ ] Correlation under scenarios: kept fixed, or re-estimated?
+- [x] Correlation (decided P4): 250-day EWMA of daily log returns, PSD by eigenvalue clipping, held fixed in scenarios
 
 ## §B7. Pricing
 
@@ -408,7 +408,8 @@ Per instrument class (v1 production choice first, alternatives in brackets):
 - [ ] Risk factors: equity spots, FX spots, curve pillars (per curve, per tenor), vol surface factors (ATM per expiry / SVI params / PCA), Z-spreads, (correlation?)
 - [ ] Shock type per factor: relative (log returns) for spots, FX and vols; absolute (bp) for rates and spreads
 - [x] Window (decided R1): 1,000 filtered days plus the 250-day stress window, every factor
-- [ ] Behaviour with missing data on Swedish holidays
+- [x] Holidays (decided R6): one union business-day grid; a closed market carries its move to its next open day
+- [x] FX (decided R5): EURSEK and USDSEK shocked by log returns, EURUSD derived; the NAV converts at the ECB reference (decided R10; the check against the snapshot is V2.12)
 - [x] Vol surface scores: EWMA λ = 0.94 per score, floored at the 25th percentile of its own EWMA path over the lookback; 1000-day lookback; 75% filtered days, 25% the 250-day window with the highest mean 1M ATM vol (unfiltered); weighted 97.5% ES and 99% VaR (decided R3). GJR-GARCH(1,1) per score as a check of the filter: V2.4.
 - [x] One lookback for all factors (decided R1, 2026-12-01): every factor filtered with floored EWMA over the same 1000 days, with the same stress window and 75/25 blend
 - [x] Vol add-on: residual (97.5% quantile of first-order P&L on the PCA residual), added to ES97.5 (decided R3)
@@ -418,10 +419,10 @@ Per instrument class (v1 production choice first, alternatives in brackets):
 ## §B9. Revaluation engine
 
 - [ ] Full revaluation for all instruments × about 1,250 scenarios (decided R1; + base + bumps for greeks)
-- [ ] Rebuild curves/surfaces per scenario, or shock the built objects directly?
+- [x] Rebuild curves and surfaces from shocked inputs in every scenario (decided R7)
 - [ ] Performance budget: ~10 positions × about 1,250 scenarios; the bottlenecks are the MC basket and about 1,250 SLV calibrations a day for the barrier (decided M1) → vectorize / reduce paths / cache. Dupire local vol from an SVI-JW refit of each repaired grid (decided P1) is not built yet
 - [ ] Output format: P&L matrix [scenario × instrument] stored, so risk and attribution both read it
-- [ ] Theta / time decay: do scenarios include a 1-day roll (horizon) or are they instantaneous?
+- [x] Instantaneous shocks, no 1-day roll; carry is in the explain (decided R7)
 
 ## §B10. Risk & P&L explain engine
 
@@ -436,7 +437,7 @@ Per instrument class (v1 production choice first, alternatives in brackets):
 - Decided for market data: the monitor in §B2 is a static HTML page (Plotly, one self-contained file built by a script). The §A1–§A3 views should reuse its look, theme handling and build pattern
 
 - [ ] Tooling: static HTML (Plotly / Altair), Streamlit exported, Jupyter → HTML, Quarto
-- [ ] One page with three tabs (§A1–§A3), or three separate pages
+- [x] One page per stage, with a shared style module from the market data monitor and the curves page (decided A8)
 - [ ] Refresh: a single script regenerates everything from a market data snapshot
 
 ## §B12. Validation & testing

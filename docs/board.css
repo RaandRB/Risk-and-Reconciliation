@@ -1,0 +1,13 @@
+:root{--c0:light-dark(#257de0,#338ced);--c1:light-dark(#f47230,#e76624);--c2:light-dark(#00b894,#00a888);--c3:light-dark(#6a4ce2,#9887ef)}
+.fig>svg{display:block;width:100%;height:auto;overflow:visible}
+.grid{stroke:var(--grid);stroke-width:1}
+.zero{stroke:var(--axis);stroke-width:1}
+.tick{fill:var(--ink2);font-size:10.5px;font-family:inherit;font-variant-numeric:tabular-nums}
+.lab{fill:var(--ink);font-size:11px;font-weight:500;font-family:inherit}
+.ln{fill:none;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
+.ln.s0{stroke:var(--c0)} .ln.s1{stroke:var(--c1)} .ln.s2{stroke:var(--c2)} .ln.s3{stroke:var(--c3)}
+.dot{stroke:var(--surface);stroke-width:1.5} .dot.s0{fill:var(--c0)} .dot.s1{fill:var(--c1)} .dot.s2{fill:var(--c2)} .dot.s3{fill:var(--c3)}
+.bar.s0{fill:var(--c0)}
+.ln.thin{stroke-width:1.1;opacity:.55}
+.lab.s0{fill:var(--c0)}.lab.s1{fill:var(--c1)}.lab.s2{fill:var(--c2)}.lab.s3{fill:var(--c3)}
+.mk{stroke-width:1.8} .mk.s1{stroke:var(--c1)} .mk.s3{stroke:var(--c3)}

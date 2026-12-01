@@ -3,7 +3,7 @@
     uv run python scripts/build_curves_surfaces.py               # reuses data/_cache/curves_figures.pkl when only text changed
     uv run python scripts/build_curves_surfaces.py --recompute   # force the full computation (about 8 minutes)
 
-The models (curve bootstrap, SVI-JW, vol grid and repair, EWMA/PCA/VaR) live in src/randr/{curves,surfaces,scenarios,risk}/
+The models (curve fit, SVI-JW, vol grid and repair, EWMA/PCA/VaR) live in src/randr/{curves,surfaces,scenarios,risk}/
 and are tested in tests/; this script reads data/canonical, runs them and writes the page. Formulas are TeX, rendered by KaTeX. Styles: writeup.css + curves.css.
 """
 from __future__ import annotations
@@ -22,14 +22,21 @@ import pandas as pd
 import pyarrow.dataset as pads
 
 import build_writeup as bw
-from randr.marketdata.simulate import ns_zero
 from randr.marketdata.smiles import SmileShapes
-from randr.curves.bootstrap import Curve, bootstrap, bootstrap_proj, pay_times
+from randr.conventions.instruments import SWAPS, swap_legs, swap_par
+from randr.canonical import derived
+from randr.curves.fit import fit_ois
+from randr.market import volgrid
+from randr.market.market import build_market
+from randr.market.snapshot import load_snapshot, par_panel, par_quotes
+from randr.marketdata.listed import third_friday
+from randr.marketdata.truth import ois_truth
 from randr.surfaces.essvi import essvi_w, fit_essvi
-from randr.surfaces.svi import call_n, density_slice, fit_svi_jw, quote_arb, svi_slice, svi_w
-from randr.surfaces.grid import GA, GB, GKM, GT, GX, I0, NK, NWING, WHI, WLO, WX, grid_ok, lp_repair
+from randr.surfaces.svi import call_n, density_slice, quote_arb, svi_slice, svi_w
+from randr.surfaces.grid import GA, GB, GKM, GT, GX, I0, NK, NWING, WHI, WLO, WX
 from randr.risk.measures import var_es
-from randr.scenarios.fhs import BLEND, FLOOR_Q, LAM, LOOK, NPC_MAX, RW, STRESS_W, VAR_TARGET, ewma_sigma, n_components, pca
+from randr.scenarios.fhs import BLEND, FLOOR_Q, LAM, LOOK, NPC_MAX, STRESS_W, VAR_TARGET, ewma_sigma, filter_panel, pca, stress_window
+from randr.scenarios.vol import scenario_grid, vol_pca
 
 CANON, TRUTH = Path("data/canonical"), Path("data/_generator_truth")
 MK = CANON / "market"
@@ -130,23 +137,8 @@ CQ = pd.read_parquet(MK / "curve_quotes.parquet")
 CQ["date"] = pd.to_datetime(CQ.date)
 T0 = CQ.date.max()
 PARAMS = json.loads((TRUTH / "params.json").read_text())
-
-
-def quotes(curve, date=T0):
-    q = CQ[(CQ.curve_id == curve) & (CQ.date == date)].sort_values("tenor_years")
-    return q.tenor_years.values, q.value.values
-
-
-def panel(curve):
-    """date x tenor_years, values in decimal."""
-    return CQ[CQ.curve_id == curve].pivot_table(index="date", columns="tenor_years", values="value").sort_index()
-
-
-def truth_curve(ccy, date=T0):
-    r = pd.read_parquet(TRUTH / "rates.parquet")
-    r = r[(r.ccy == ccy) & (pd.to_datetime(r.date) == date)].iloc[0]
-    lam = PARAMS["rates"]["ccy"][ccy]["ns_lambda"]
-    return lambda x: ns_zero(np.asarray(x, float)[None, :], np.array([[r.b0]]), np.array([[r.b1]]), np.array([[r.b2]]), lam)[0]
+SNAP = load_snapshot(T0, vols=False)          # today's quotes (randr.market); every curve, forward and Z-spread below is built from it
+MKT = build_market(SNAP)
 
 
 # ------------------------------------------------------------------ equity forward and dividends
@@ -156,37 +148,6 @@ DIV = pd.read_parquet(MK / "implied_dividends.parquet")
 DIV["date"] = pd.to_datetime(DIV.date)
 
 
-def div_profile(uid):
-    """Share of a calendar year's dividends paid in each month, from the history of daily ex-dividend points."""
-    d = IDX[IDX.instrument_id == uid]
-    m = d.groupby(d.date.dt.month).dividend_points.sum()
-    m = m.reindex(range(1, 13), fill_value=0.0)
-    return (m / m.sum()).values
-
-
-def pv_divs(uid, ois, horizon, date=T0):
-    """PV of dividends paid in (date, date + horizon], from implied points per calendar year spread by the monthly profile."""
-    pts = DIV[(DIV.underlying_id == uid) & (DIV.date == date)].set_index("year").dividend_points
-    prof = div_profile(uid)
-    out = []
-    for H in np.atleast_1d(horizon):
-        end = date + pd.Timedelta(days=365.25 * H)
-        pv = 0.0
-        for y, p in pts.items():
-            for mth in range(1, 13):
-                mid = pd.Timestamp(year=int(y), month=mth, day=15)
-                if date < mid <= end:
-                    t = (mid - date).days / 365.25
-                    pv += p * prof[mth - 1] * ois.df(t)[0]
-        out.append(pv)
-    return np.array(out)
-
-
-def third_friday(y, m):
-    d = pd.Timestamp(year=y, month=m, day=1)
-    return d + pd.Timedelta(days=(4 - d.weekday()) % 7 + 14)
-
-
 # ------------------------------------------------------------------ figures
 # ------------------------------------------------------------------ vol scenarios: sticky-moneyness grid, PCA scores, FHS (EWMA)
 
@@ -194,104 +155,58 @@ def third_friday(y, m):
 NUM = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
 
 
-def ois_short(date):
-    """EUR OIS discount factors to 2Y in closed form: every payment date up to 2Y is a pillar."""
-    t, q = quotes("EUR.OIS.ESTR", date)
-    P = {}
-    for ti, si in zip(t, q):
-        if ti > 2 + 1e-9:
-            break
-        if ti < 1:
-            P[ti] = 1 / (1 + si * ti)
-        else:
-            p = pay_times(ti)
-            a = np.diff(np.r_[0.0, p])
-            P[ti] = (1 - si * sum(ai * P[pi] for pi, ai in zip(p[:-1], a[:-1]))) / (1 + si * a[-1])
-    tt = np.array(sorted(P))
-    return Curve(tt, -np.log([P[x] for x in tt]) / tt, "flat")
-
-
-def vol_history(uid):
-    """Daily SVI-JW fit on the vendor grid, with that day's forward; returns dates, grids W[d, j, i], check flags, ATM 1M vol, fit RMSE, flags for grids that failed a check and were repaired, fit times, largest vol change of each repair."""
-    vs = pads.dataset(MK / "vol_surface", format="parquet").to_table().to_pandas()
-    vs["date"] = pd.to_datetime(vs.date)
-    vs = vs[vs.underlying_id == uid]
-    spot = IDX[IDX.instrument_id == uid].groupby("date").close.last()
-    dates, Ws, ok, atm, rm, rep, tm, rdv = [], [], [], [], [], [], [], []
-    prev = None
-    for d, g in vs.groupby("date"):
-        if d not in spot.index:
-            continue
-        ois = ois_short(d)
-        Ts = np.sort(g.tenor_years.unique())
-        lnf = dict(zip(Ts, ois.zero(Ts) * Ts + np.log(1 - pv_divs(uid, ois, Ts, d) / spot[d])))
-        gg = g.assign(T=g.tenor_years, k=np.log(g.moneyness) - g.tenor_years.map(lnf), iv=g.implied_vol)
-        t0 = time.perf_counter()
-        p = fit_svi_jw(gg[["T", "k", "iv"]], prev)
-        tm.append(time.perf_counter() - t0)
-        prev = p["x"] if len(p["x"]) == (len(prev) if prev is not None else len(p["x"])) else None
-        W = np.array([svi_w(p, GKM[j], t) for j, t in enumerate(GT)])
-        bad = not grid_ok(W)
-        dv = 0.0
-        if bad:
-            W2 = lp_repair(W)[0]
-            dv = float(np.abs(np.sqrt(W2 / GT[:, None]) - np.sqrt(W / GT[:, None])).max())      # largest vol change of the repair, vol units
-            W = W2
-        rdv.append(dv)
-        dates.append(d); Ws.append(W); rm.append((p["rmse_bp"], *quote_arb(gg[["T", "k", "iv"]]))); rep.append(bad)
-        ok.append((p["g_min"] >= 0, p["calendar_ok"]))
-        atm.append(float(np.sqrt(svi_w(p, 0.0, GT[0]) / GT[0])))
-    return pd.DatetimeIndex(dates), np.array(Ws), np.array(ok), np.array(atm), np.array(rm), np.array(rep), np.array(tm), np.array(rdv)
-
-
 def figures():
     F, S = {}, {}
     pct, bp = 100.0, 1e4
 
     # discount curve: two interpolations on the same quotes
-    t, q = quotes("EUR.OIS.ESTR")
-    flat, e1 = bootstrap(t, q, "flat")
-    spl, e2 = bootstrap(t, q, "spline")
-    tz = truth_curve("EUR")
-    S["ois_err"] = max(e1, e2) * bp
+    t, q = par_quotes("EUR.OIS.ESTR", T0)
+    f_ll, f_mc = build_market(SNAP, "loglin").fits["EUR.OIS.ESTR"], MKT.fits["EUR.OIS.ESTR"]
+    flat, mc = f_ll.curve, f_mc.curve
+    tz = ois_truth("EUR", T0, TRUTH.resolve()).zero
+    S["ois_err"] = float(max(np.abs(f_ll.resid).max(), np.abs(f_mc.resid).max()) * bp)
+    tf = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        fit_ois(list(SNAP.par["EUR.OIS.ESTR"][0]), SNAP.par["EUR.OIS.ESTR"][1], "EUR.OIS.ESTR", T0.date())
+        tf.append(time.perf_counter() - t0)
+    S["ois_fit_ms"] = min(tf) * 1e3
     x = np.linspace(0.02, 30, 900) + 0.0137
     x = x[x < 30]
     ft = -(np.log(np.exp(-tz(x + 1e-4) * (x + 1e-4))) - np.log(np.exp(-tz(x - 1e-4) * (x - 1e-4)))) / 2e-4
     F["ois_fit"] = svg_lines([
         dict(name="Log-linear DF", x=x, y=flat.fwd(x) * pct, slot=0),
-        dict(name="Cubic spline", x=x, y=spl.fwd(x) * pct, slot=1),
+        dict(name="Monotone convex", x=x, y=mc.fwd(x) * pct, slot=1),
         dict(name="Generator truth", x=x, y=ft * pct, slot=3, dash=True)],
         unit="%", logx=True, xticks=TENOR_TICKS, label="EUR ESTR instantaneous forward curve under two interpolations")
     F["ois_par"] = svg_lines([
-        dict(name="Zero rate z(t)", x=x, y=spl.zero(x) * pct, slot=1),
-        dict(name="Forward f(t)", x=x, y=spl.fwd(x) * pct, slot=0, dash=True),
+        dict(name="Zero rate z(t)", x=x, y=mc.zero(x) * pct, slot=1),
+        dict(name="Forward f(t)", x=x, y=mc.fwd(x) * pct, slot=0, dash=True),
         dict(name="Generator forward", x=x, y=ft * pct, slot=3, dash=True),
         dict(name="Par quotes S", x=t, y=q * pct, slot=2, line=False, dots=True)],
         unit="%", logx=True, xticks=TENOR_TICKS, label="EUR ESTR par quotes against the fitted zero and forward curves")
-    S["fwd_gap_bp"] = float(np.abs(spl.fwd(x) - ft).max() * bp)                       # fitted forward against the generator's, all maturities
+    S["fwd_gap_bp"] = float(np.abs(mc.fwd(x) - ft).max() * bp)                       # fitted forward against the generator's, all maturities
     i10_ = int(np.argmin(np.abs(t - 10)))
-    S["ois_3"] = (float(q[i10_] * pct), float(spl.zero(10.0)[0] * pct), float(spl.fwd(np.array([10.0]))[0] * pct))
+    S["ois_3"] = (float(q[i10_] * pct), float(mc.zero(10.0)[0] * pct), float(mc.fwd(np.array([10.0]))[0] * pct))
 
     # locality: bump the 10Y quote by 1bp
     i10 = int(np.argmin(np.abs(t - 10)))
-    qb = q.copy()
-    qb[i10] += 1e-4
-    flat_b, _ = bootstrap(t, qb, "flat")
-    spl_b, _ = bootstrap(t, qb, "spline")
+    flat_b = build_market(SNAP.bump_par("EUR.OIS.ESTR", i10, 1e-4), "loglin").fits["EUR.OIS.ESTR"].curve
+    mc_b = build_market(SNAP.bump_par("EUR.OIS.ESTR", i10, 1e-4)).fits["EUR.OIS.ESTR"].curve
     x2 = np.linspace(0.3, 30, 800) + 0.011
     F["ois_local"] = svg_lines([
         dict(name="Log-linear DF", x=x2, y=(flat_b.fwd(x2) - flat.fwd(x2)) * bp, slot=0),
-        dict(name="Cubic spline", x=x2, y=(spl_b.fwd(x2) - spl.fwd(x2)) * bp, slot=1)],
+        dict(name="Monotone convex", x=x2, y=(mc_b.fwd(x2) - mc.fwd(x2)) * bp, slot=1)],
         unit="", zero=True, logx=True, xticks=TENOR_TICKS, label="Forward curve change after a 1bp bump of the 10Y quote")
-    dfl, dsp = (flat_b.fwd(x2) - flat.fwd(x2)) * bp, (spl_b.fwd(x2) - spl.fwd(x2)) * bp
+    dfl, dsp = (flat_b.fwd(x2) - flat.fwd(x2)) * bp, (mc_b.fwd(x2) - mc.fwd(x2)) * bp
     reach = lambda a, lo, hi: float(np.abs(a[(x2 >= lo) & (x2 < hi)]).max())
     S["loc"] = dict(flat_in=reach(dfl, 7, 12), flat_out=max(reach(dfl, 0, 7), reach(dfl, 12, 31)),
-                    spl_in=reach(dsp, 7, 12), spl_mid=reach(dsp, 2, 7), spl_long=reach(dsp, 12, 31))
+                    mc_in=reach(dsp, 7, 12), mc_mid=reach(dsp, 2, 7), mc_long=reach(dsp, 12, 31))
     S["n_pillars"] = len(t)
     S["q_short"] = float(q[0] * pct)
 
     # PCA of daily par quote changes
-    P = panel("EUR.OIS.ESTR")
+    P = par_panel("EUR.OIS.ESTR")
     dP = (P.diff().dropna() * bp)
     ev, vec = pca(dP.values)
     ten = dP.columns.values
@@ -311,9 +226,9 @@ def figures():
     # HS vs FHS envelopes and EWMA vol
     sig = pd.DataFrame({c: ewma_sigma(dP[c].values)[0] for c in dP.columns}, index=dP.index)
     sigT = np.array([ewma_sigma(dP[c].values)[1] for c in dP.columns])
-    win = dP.iloc[-RW:]
+    win = dP.iloc[-LOOK:]
     hs = win.values
-    fhs = (win / sig.iloc[-RW:]).values * sigT
+    fhs = (win / sig.iloc[-LOOK:]).values * sigT
     F["envelope"] = svg_lines([
         dict(name="HS 99%", x=ten, y=np.percentile(hs, 99, axis=0), slot=0),
         dict(name="HS 1%", x=ten, y=np.percentile(hs, 1, axis=0), slot=0, dash=True),
@@ -324,21 +239,22 @@ def figures():
     S["env10"] = (ri(hs), ri(fhs))
 
     # projection curve: EURIBOR 6M with ESTR discounting
-    tp, qp = quotes("EUR.IRS.EURIBOR6M")
-    proj, e3 = bootstrap_proj(tp, qp, spl, 0.5)
-    S["proj_err"] = e3 * bp
+    tp, qp = par_quotes("EUR.IRS.EURIBOR6M", T0)
+    pf = MKT.fits["EUR.IRS.EURIBOR6M"]
+    proj = pf.curve
+    S["proj_err"] = float(np.abs(pf.resid).max() * bp)
     x3 = np.linspace(0.5, 20, 400)
     F["proj"] = svg_lines([
-        dict(name="EURIBOR 6M curve", x=x3, y=proj.simple_fwd(x3, 0.5) * pct, slot=1),
-        dict(name="ESTR curve", x=x3, y=spl.simple_fwd(x3, 0.5) * pct, slot=0)],
+        dict(name="EURIBOR 6M curve", x=x3, y=proj.simple_fwd(x3, x3 + 0.5) * pct, slot=1),
+        dict(name="ESTR curve", x=x3, y=mc.simple_fwd(x3, x3 + 0.5) * pct, slot=0)],
         unit="%", logx=True, xticks=[(0.5, "6M"), (1, "1Y"), (2, "2Y"), (5, "5Y"), (10, "10Y"), (20, "20Y")],
         label="6-month forward rates projected from the two EUR curves")
     S["n_proj"] = len(tp)
-    S["basis_5y"] = float(np.ravel(proj.simple_fwd(5.0, 0.5) - spl.simple_fwd(5.0, 0.5))[0] * bp)
+    S["basis_5y"] = float(np.ravel(proj.simple_fwd(5.0, 5.5) - mc.simple_fwd(5.0, 5.5))[0] * bp)
 
     # basis history
     def spread(a, b, ten_y):
-        pa, pb = panel(a), panel(b)
+        pa, pb = par_panel(a), par_panel(b)
         ca, cb = pa.columns[np.argmin(np.abs(pa.columns - ten_y))], pb.columns[np.argmin(np.abs(pb.columns - ten_y))]
         return ((pa[ca] - pb[cb]) * bp).dropna()
     be, bs = spread("EUR.IRS.EURIBOR6M", "EUR.OIS.ESTR", 5), spread("SEK.IRS.STIBOR3M", "SEK.OIS.SWESTR", 5)
@@ -359,19 +275,18 @@ def figures():
     fut["date"] = pd.to_datetime(fut.date)
     fut = fut[(fut.date == T0) & fut.instrument_id.str.startswith("FUT.FESX.")].copy()
     fut["exp"] = pd.to_datetime([third_friday(int(s[-6:-2]), int(s[-2:])) for s in fut.instrument_id])
-    fut["T"] = (fut.exp - T0).dt.days / 365.25
+    fut["T"] = (fut.exp - T0).dt.days / 365.0
     fut = fut[fut["T"] > 0.02].sort_values("T")
-    r_f = spl.zero(fut["T"].values)
+    r_f = mc.zero(fut["T"].values)
     q_fut = r_f - np.log(fut.settle_price.values / S0) / fut["T"].values
     xh = np.linspace(0.05, max(2.0, fut["T"].max()), 120)
-    pvd = pv_divs(uid, spl, xh)
-    q_div = -np.log(1 - pvd / S0) / xh
+    q_div = mc.zero(xh) - np.log(MKT.index_fwd(uid, xh) / S0) / xh            # the dividend yield a flat-yield forward would need to match MKT's forward
     F["eq_fwd"] = svg_lines([
         dict(name="From dividend points", x=xh, y=q_div * pct, slot=0),
         dict(name="From futures", x=fut["T"].values, y=q_fut * pct, slot=1, dots=True)],
         unit="%", xticks=[(0.25, "3M"), (0.5, "6M"), (1, "1Y"), (1.5, "18M"), (2, "2Y")],
         label="SX5E dividend yield implied by the forward, two sources")
-    S["prof"] = div_profile(uid)
+    S["prof"] = SNAP.profile[uid]
     S["q_true"] = PARAMS["equity"]["indices"]["SX5E"]["div_yield"] * pct
     S["q_div"] = {h_: float(np.interp(h_, xh, q_div) * pct) for h_ in (0.25, 1.0, 2.0)}
     S["q_fut"] = [(s_[-6:], float(tt), float(qq * pct)) for s_, tt, qq in zip(fut.instrument_id, fut["T"], q_fut)]
@@ -393,11 +308,11 @@ def figures():
     vsx = vs[vs.underlying_id == uid]
     g = vsx[vsx.date == T0].copy()
     Ts = np.sort(g.tenor_years.unique())
-    lnfs = {Tv: spl.zero(Tv)[0] * Tv + np.log(1 - pv_divs(uid, spl, Tv)[0] / S0) for Tv in Ts}
+    lnfs = dict(zip(Ts, np.log(MKT.index_fwd(uid, Ts) / S0)))
     g = g.assign(T=g.tenor_years, k=np.log(g.moneyness) - g.tenor_years.map(lnfs), iv=g.implied_vol)
-    tz_ = truth_curve("EUR")
+    tz_ = ois_truth("EUR", T0, TRUTH.resolve()).zero
     S["lnf_gap"] = float(max(abs(lnfs[Tv] - (tz_(np.array([Tv]))[0] - PARAMS["equity"]["indices"]["SX5E"]["div_yield"]) * Tv) for Tv in Ts) * pct)
-    p = fit_svi_jw(g[["T", "k", "iv"]])
+    p = volgrid.day_grid(SNAP, uid, vsx[vsx.date == T0], mc)["fit"]          # the batch's own function: the fit stored in data/derived for this day
     S["fit"] = p
     S["fit_essvi"] = fit_essvi(g[["T", "k", "iv"]])
     S["noise_bp"] = float(np.sqrt(np.mean((0.004 * g.iv) ** 2)) * bp)
@@ -491,7 +406,7 @@ def figures():
         label="SX5E 3M smile after spot falls 10%, under three smile dynamics; x strike in % of the old spot")
     S["skew3m"] = skew
 
-    # ---- worked shock examples: last 250 days, largest move of each factor
+    # ---- worked shock examples: last 1000 days, largest move of each factor
     def tlab(y):
         return f"{round(y * 52)}W" if y < 0.08 else (f"{round(y * 12)}M" if y < 1 else f"{y:g}Y")
     S["ois_tenors"] = ", ".join(tlab(v) for v in t)
@@ -501,34 +416,36 @@ def figures():
     j10 = int(np.argmin(np.abs(ten - 10)))
     hs_ = int(np.argmax(np.abs(hs[:, j10])))
     S["ois_ex"] = dict(S10=float(q[i10] * pct), day=f"{wd[hs_]:%d %b %Y}", raw=float(hs[hs_, j10]),
-                       sig_h=float(sig.iloc[-RW:].values[hs_, j10]), sig_now=float(sigT[j10]), fhs=float(fhs[hs_, j10]),
+                       sig_h=float(sig.iloc[-LOOK:].values[hs_, j10]), sig_now=float(sigT[j10]), fhs=float(fhs[hs_, j10]),
                        hs1=float(np.percentile(hs[:, j10], 1)), hs99=float(np.percentile(hs[:, j10], 99)),
                        fhs1=float(np.percentile(fhs[:, j10], 1)), fhs99=float(np.percentile(fhs[:, j10], 99)))
-    PP = panel("EUR.IRS.EURIBOR6M")
+    PP = par_panel("EUR.IRS.EURIBOR6M")
     c5p, c5o = PP.columns[np.argmin(np.abs(PP.columns - 5))], ten[np.argmin(np.abs(ten - 5))]
     dPP = (PP.diff() * bp).reindex(wd)
     db_ = dPP[c5p] - dP.loc[wd, c5o]
     S["proj_ex"] = dict(q5=float(PP[c5p].iloc[-1] * pct), p1=float(np.nanpercentile(dPP[c5p], 1)), p99=float(np.nanpercentile(dPP[c5p], 99)),
                         b1=float(np.nanpercentile(db_, 1)), b99=float(np.nanpercentile(db_, 99)))
     gE = spread("EUR.GOVT.AAA", "EUR.OIS.ESTR", 10)
-    dg = gE.diff().iloc[-RW:]
+    dg = gE.diff().iloc[-LOOK:]
     S["govt_ex"] = dict(g=float(gE.iloc[-1]), p1=float(dg.quantile(0.01)), p99=float(dg.quantile(0.99)))
-    dl2, dd2 = dl_.iloc[-RW:], dd_.iloc[-RW:]
+    dl2, dd2 = dl_.iloc[-LOOK:], dd_.iloc[-LOOK:]
     he = int(np.nanargmax(np.abs(dl2.values)))
     S["eq_ex"] = dict(S0=float(S0), yr=yr, D=float(dv.iloc[-1]), day=f"{dl2.index[he]:%d %b %Y}", dS=float(dl2.iloc[he] * pct),
                       dD=float(dd2.iloc[he] * pct), S1=float(S0 * np.exp(dl2.iloc[he])), D1=float(dv.iloc[-1] * np.exp(dd2.iloc[he])))
 
 
     # ---- vol scenarios: grid history, PCA, floored EWMA, stress blend, repair, example revaluation
-    dts, WH, okH, atmH, rmH, repH, tmH, rdvH = vol_history(uid)
+    gv, cv = derived.read("vol_grid"), derived.read("vol_checks")                       # the daily batch (data/derived): repaired grids and their checks
+    gv, cv = gv[gv.uid == uid].sort_values("date"), cv[cv.uid == uid].sort_values("date")
+    dts, WH = pd.DatetimeIndex(gv.date), np.stack([np.array(w).reshape(GKM.shape) for w in gv.W])
+    okH, atmH, repH, tmH, rdvH = cv[["g_ok", "cal_ok"]].to_numpy(), cv.atm.to_numpy(), cv.repaired.to_numpy(), cv.t_fit.to_numpy(), cv.repair_dv.to_numpy()
+    rmH = cv[["rmse_bp", "q_cal", "q_conv"]].to_numpy(float)
     X = np.log(WH.reshape(len(WH), -1))
     dX = np.diff(X, axis=0)
     L = LOOK
-    ev, E = pca(dX[-L:])
-    NPC = n_components(ev)
-    E = E[:, :NPC] * np.where(E[:, :NPC].sum(0) < 0, -1, 1)
+    pc = vol_pca(uid)                                                                   # scenarios.vol: PCA of the last LOOK days, the components kept, the residual
+    ev, E, NPC, resd = pc.ev, pc.E, pc.npc, pc.resid.values
     fsc = dX @ E
-    resd = dX - fsc @ E.T
     sig = np.empty((len(fsc) + 1, NPC))
     for kk in range(NPC):
         sig[:-1, kk], sig[-1, kk] = ewma_sigma(fsc[:, kk])
@@ -536,20 +453,17 @@ def figures():
     sgf = np.maximum(sig, flo)
     fF = fsc[-L:] * (sgf[-1] / sgf[-L - 1:-1])
     mATM = pd.Series(atmH, index=dts).rolling(STRESS_W).mean()
-    i_end = int(np.nanargmax(mATM.values))
+    i_end = int(dts.get_loc(stress_window(pd.Series(atmH, index=dts))[1]))      # R1's stress window, fhs.stress_window
     fS = fsc[i_end - STRESS_W:i_end]
     W0 = WH[-1]
     X0 = np.log(W0).ravel()
     shocks = np.vstack([fF, fS]) @ E.T
-    Wsc = np.exp(X0 + shocks).reshape(-1, *GKM.shape)
     wts = np.r_[np.full(L, (1 - BLEND) / L), np.full(STRESS_W, BLEND / STRESS_W)]
-    bad = [i for i in range(len(Wsc)) if not grid_ok(Wsc[i])]
-    rdvS = []
-    for i in bad:                                                       # repair: smallest vega-weighted change in call prices
-        Wr_ = lp_repair(Wsc[i])[0]
-        rdvS.append(float(np.abs(np.sqrt(Wr_ / GT[:, None]) - np.sqrt(Wsc[i] / GT[:, None])).max()))
-        Wsc[i] = Wr_
-    rdvS = np.array(rdvS) if rdvS else np.zeros(1)
+    Wsc, dvS = np.empty((len(shocks),) + GKM.shape), np.zeros(len(shocks))
+    for i, s_ in enumerate(shocks):                                     # W0 * exp(shock), repaired when it fails (M1): scenarios.vol
+        Wsc[i], dvS[i] = scenario_grid(W0, s_)
+    bad = list(np.flatnonzero(dvS > 0))
+    rdvS = dvS[bad] if bad else np.zeros(1)
     # worked repair: the scenario whose repair moved a vol the most, the node and both vols
     if bad:
         ib = bad[int(np.argmax(rdvS))]
@@ -562,8 +476,8 @@ def figures():
     else:
         rex = dict(T=0.0, K=0.0, v0=0.0, v1=0.0, nviol=0, n_moved=0)
     # example: short 3M 90% put, 10m EUR notional, revalued on each scenario grid (vol only)
-    o3 = ois_short(T0)
-    F3 = (S0 - pv_divs(uid, o3, 0.25)[0]) / o3.df(0.25)[0]
+    o3 = MKT.ois("EUR")
+    F3 = float(MKT.index_fwd(uid, [0.25])[0])
     P3 = o3.df(0.25)[0]
     kput = float(np.log(0.9 * S0 / F3))
     units = 10e6 / S0
@@ -604,8 +518,8 @@ def figures():
 
     # ---- market factors: every shocked quantity, its shock form, today's FHS range and one common example day
     def fhs_last(s):
-        s = s.dropna(); sg, sT = ewma_sigma(s.values)
-        return s.iloc[-RW:] * sT / sg[-RW:]
+        z, sT, flo = filter_panel(s.dropna().to_frame("x"))                    # scenarios.fhs: the floored EWMA filter, today's vol
+        return z.x.iloc[-LOOK:] * max(sT.x, flo.x)
     def wq(x, w, q):
         o = np.argsort(x); c = np.cumsum(w[o]) / w.sum()
         return float(x[o][np.searchsorted(c, q)])
@@ -639,25 +553,23 @@ def figures():
                            xkind="date", label="PC1 score: 5-day average absolute change, EWMA volatility and the floor")
 
     # ---- worked examples for the step-by-step page
-    P_ = lambda x: float(spl.df(x)[0])
+    P_ = lambda x: float(mc.df(x)[0])
     i6, i2 = int(np.argmin(np.abs(t - 0.5))), int(np.argmin(np.abs(t - 2)))
-    S["ex_fit"] = dict(S6=float(q[i6] * pct), P6=P_(0.5), S2=float(q[i2] * pct), P1=P_(1.0), P2=P_(2.0),
-                       S2_model=(1 - P_(2.0)) / (P_(1.0) + P_(2.0)) * pct, z10=float(spl.zero(10.0)[0] * pct), P10=P_(10.0))
+    l6, l2 = (swap_legs(T0.date(), tn, SWAPS["EUR.OIS.ESTR"]) for tn in ("6M", "2Y"))
+    S["ex_fit"] = dict(S6=float(q[i6] * pct), a6=float(l6.a[0]), Ps6=P_(l6.ts[0]), Pe6=P_(l6.te[0]), S6_model=swap_par(l6, mc) * pct,
+                       S2=float(q[i2] * pct), a2=[float(a) for a in l2.a], S2_model=swap_par(l2, mc) * pct,
+                       z10=float(mc.zero(10.0)[0] * pct), P10=P_(10.0))
     N = 100e6
     K10 = float(q[i10])
-    recv = lambda c: N * (K10 * c.df(np.arange(1.0, 11.0)).sum() - (1 - c.df(10.0)[0]))
-    A10 = float(spl.df(np.arange(1.0, 11.0)).sum())
-    S["ex_use"] = dict(A10=A10, kr_formula=-N * A10 * 1e-4, kr=float(recv(spl_b) - recv(spl)), K10=K10 * pct)
-    L5, E5 = float(np.ravel(proj.simple_fwd(5.0, 0.5))[0]), float(np.ravel(spl.simple_fwd(5.0, 0.5))[0])
+    l10 = swap_legs(T0.date(), "10Y", SWAPS["EUR.OIS.ESTR"])                 # real schedule and accruals (A5), not ten round years
+    recv = lambda c: N * (K10 * (l10.a * c.df(l10.tp)).sum() - ((c.df(l10.ts) / c.df(l10.te) - 1) * c.df(l10.fp)).sum())
+    A10 = float((l10.a * mc.df(l10.tp)).sum())
+    S["ex_use"] = dict(A10=A10, kr_formula=-N * A10 * 1e-4, kr=float(recv(mc_b) - recv(mc)), K10=K10 * pct)
+    L5, E5 = float(np.ravel(proj.simple_fwd(5.0, 5.5))[0]), float(np.ravel(mc.simple_fwd(5.0, 5.5))[0])
     S["ex_proj"] = dict(L5=L5 * pct, E5=E5 * pct, cpn=N * 0.5 * L5 * P_(5.5), P55=P_(5.5))
-    sg = S["govt_ex"]["g"] / bp
-    tb = np.arange(1.0, 11.0)
-    cf = np.r_[np.full(9, 2.0), 102.0]
-    vb = lambda s_: float((cf * np.exp(-(spl.zero(tb) + s_) * tb)).sum())
-    S["ex_govt"] = dict(s=sg * bp, V=vb(sg), V0=vb(0.0), cs01=vb(sg + 1e-4) - vb(sg))
-    PV1 = float(pv_divs(uid, spl, 1.0)[0])
-    F1 = (S0 - PV1) / P_(1.0)
-    S["ex_fwd"] = dict(PV1=PV1, P1=P_(1.0), F1=F1, r1=float(spl.zero(1.0)[0] * pct), q1=float((spl.zero(1.0)[0] - np.log(F1 / S0)) * pct))
+    F1 = float(MKT.index_fwd(uid, [1.0])[0])
+    PV1 = S0 - F1 * P_(1.0)                                                  # F = (S - PV) / P, so PV = S - F P
+    S["ex_fwd"] = dict(PV1=PV1, P1=P_(1.0), F1=F1, r1=float(mc.zero(1.0)[0] * pct), q1=float((mc.zero(1.0)[0] - np.log(F1 / S0)) * pct))
     j3 = int(np.argmin(np.abs(p["T"] - 0.25)))
     g3 = g[np.isclose(g["T"], p["T"][j3]) & np.isclose(g.moneyness, 0.9)].iloc[0]
     v3, psi3, p3, c3, vt3 = (float(x) for x in p["jw"][j3])
@@ -687,20 +599,20 @@ def alternatives(S):
     """Methods considered per object: one group list, (id, caption, [(method, how, evidence, status)])."""
     ref = lambda n: f'<a class="ref" href="#r{n}">[{n}]</a>'
     g = dict(
-        ois=[("o-ois-int", "Interpolation for the bootstrap", [
+        ois=[("o-ois-int", "Interpolation for the curve fit", [
              ("Log-linear discount factors", r"\(\ln P\) linear between pillars, forwards flat", "Robust and fully local; the usual library default. Forward curve is a staircase " + ref(3), "Check"),
              ("Linear zero rates", r"\(z\) linear between pillars", "Simple; forwards jump at pillars", "Not used"),
-             ("Cubic spline on zero rates", "Natural spline through the pillar zeros", "Smooth, but non-local: a bump at one pillar moves forwards well away from it", "Used"),
-             ("Monotone convex", "Hagan-West: piecewise quadratic forwards, constrained by the discrete forwards", "Built for curve construction: continuous, positive forwards, nearly local " + ref(3), "Decided (C3)"),
+             ("Cubic spline on zero rates", "Natural spline through the pillar zeros", "Smooth, but non-local: a bump at one pillar moves forwards well away from it", "Not used"),
+             ("Monotone convex", "Hagan-West: piecewise quadratic forwards, constrained by the discrete forwards", "Built for curve construction: continuous, positive forwards, nearly local " + ref(3), "Used (C3)"),
              ("Meeting-date steps", "Forwards flat between central bank meetings up to about 2Y", "How the front end is built in practice " + ref(6) + "; needs a generator change", "V2.2")]),
              ("o-ois-shock", "Ways to shock a rate curve", [
-             ("Par quotes, rebuilt", r"\(S_i + \Delta S_i\), re-bootstrap", "Same coordinates as the hedge instruments and the key-rate DV01", "Used"),
+             ("Par quotes, rebuilt", r"\(S_i + \Delta S_i\), refit", "Same coordinates as the hedge instruments and the key-rate DV01", "Used"),
              ("Zero rates at vertices", r"\(z(T_v) + \Delta z(T_v)\), interpolate", "How FRTB and ISDA SIMM define rate risk factors " + ref(9) + "; result depends on the interpolation", "Check"),
              ("Factor shocks (PCA, Nelson-Siegel)", "Shock 3 factors, rebuild", "Smooth and few factors " + ref(7) + "; misses local moves", "Check"),
              ("Prescribed shapes", "Parallel, steepener, flattener, short-end up and down", "Standardised IRRBB stress scenarios " + ref(11) + "; stress testing, not VaR", "Stress")])],
         proj=[("o-proj", "How the projection curve moves against discounting", [
              ("IBOR quotes shocked, rebuilt", "Same historical day as OIS", "Consistent with the quote-space shocks of section 1", "Used"),
-             ("OIS plus a basis curve", r"Shock \(b(T)\) as a separate factor", "Same result when both use day \(h\); clearer attribution", "Check"),
+             ("OIS plus a basis curve", r"Shock \(b(T)\) as a separate factor", r"Same result when both use day \(h\); clearer attribution", "Check"),
              ("Basis fixed", "Projection moves 1:1 with OIS", "Simplest; loses basis risk", "Not used")])],
         govt=[],
         fwd=[("o-div", "Ways to move dividends when spot moves", [
@@ -834,7 +746,7 @@ def story(F, S):
             "the vol surface is fitted in moneyness against that forward, and a short put at the end uses all four for one VaR.")
         + table(["Object", "Inputs", "Fit error"], rows)
         + '<p class="flow-note">Figure tags: <span class="layer canonical">canonical</span> plots cleaned data, <span class="layer fitted">fitted</span> is computed here, '
-          '<span class="layer truth">truth</span> uses the generator\'s hidden state. Conventions are the generator\'s: annual fixed legs, year fractions equal to the tenor.</p>')
+          '<span class="layer truth">truth</span> uses the generator\'s hidden state. Quotes follow market conventions (decision A7): T+2 start, business-day calendars, ACT/360 OIS legs, 30/360 fixed against ACT/360 EURIBOR.</p>')
 
     # ---------------------------------------------------------------- 1 how a scenario is built
     hl = np.log(0.5) / np.log(LAM)
@@ -864,9 +776,9 @@ def story(F, S):
             ("Rate quotes", r"\(S + \Delta S\), in bp", "Rates sit near zero and can be negative, where a relative change is undefined. Banks and the 2024 Basel recalibration of rate shocks use absolute changes " + refk('Marcucci') + refk('Basel Committee (2024)') + "."),
             ("Spot, dividend points", r"\(x\,e^{\Delta\ln x}\)", "Both are positive, and their moves scale with their level: a 2% day is a 2% day at any index level."),
             ("Vol scores", r"\(f + \Delta f\)", r"Scores are coordinates of \(\Delta\ln w\), so the shock is relative in total variance, which stays positive.")])
-        + P(f"Rates and equity take the last {RW} days ({S['win'][0]} to {S['win'][1]}). The vol surface takes the last {LOOK} days plus a stress window, because its smaller principal components "
-            "need a longer history to settle. Since correlation comes from sharing days, different day sets leave no single scenario on which to revalue a delta-hedged option; one shared lookback is the open decision R1.")
-        + P(f"Each section ends with what one day does to its object: {fc['day']}, the largest SX5E move of the last {RW} days."))
+        + P(f"Every factor takes the same {LOOK} filtered days ({S['win'][0]} to {S['win'][1]}) plus the {STRESS_W}-day stress window at {BLEND * 100:.0f}% weight (R1). "
+            "Correlation comes from sharing days, so one day set is what leaves a single scenario on which to revalue a delta-hedged option.")
+        + P(f"Each section ends with what one day does to its object: {fc['day']}, the largest SX5E move of the last {LOOK} days."))
 
     # ---------------------------------------------------------------- 2 rate curves
     spot_dn = fc["spot"][2] < 0
@@ -877,21 +789,21 @@ def story(F, S):
             f"The market quotes ESTR through par rates of overnight index swaps, {S['n_pillars']} of them: {S['ois_tenors']}. "
             r"A pricer needs \(P(t)\) at any date, so " + f"{S['n_pillars']}" + " numbers must become a whole curve.")
         + P(r"A par rate \(S_i\) makes the swap to \(T_i\) worth zero: the fixed leg, worth \(S_i\sum_j P(j)\), equals the compounded overnight leg, worth \(1 - P(T_i)\). "
-            "So each quote is one equation in discount factors (one payment under 1Y):")
-        + eq(r"S_i = \frac{1 - P(T_i)}{\sum_{j=1}^{T_i} P(j)} \quad (T_i \ge 1), \qquad S_i = \frac{1/P(T_i) - 1}{T_i} \quad (T_i < 1)")
-        + P(r"The unknowns are one zero rate \(z_i\) at each quote maturity (pillar) \(T_i\). A natural cubic spline through \((T_i, z_i)\) gives \(z(t)\) everywhere, and")
+            r"With the swap starting two business days out at \(t_s\), accruals \(a_j\) (ACT/360) and payments two business days after each accrual end \(t_j\), each quote is one equation in discount factors (one period under 1Y):")
+        + eq(r"S_i = \frac{\sum_j \big(P(t_{j-1})/P(t_j) - 1\big)\,P(t_j^{\text{pay}})}{\sum_j a_j\,P(t_j^{\text{pay}})}, \qquad t_0 = t_s")
+        + P(r"The unknowns are one zero rate \(z_i\) at each quote's last accrual end (its pillar) \(T_i\). Monotone convex interpolation " + refk('Hagan') + r" through \((T_i, z_i)\) gives \(z(t)\) everywhere, and")
         + eq(r"P(t) = e^{-z(t)\,t}, \qquad f(t) = -\frac{\partial}{\partial t}\ln P(t)")
         + P(f"As many unknowns as quotes, so the curve reprices every quote: the largest error is {S['ois_err']:.0e} bp, round-off. Exactness is the point: these swaps are the hedge instruments, "
             "and a curve that missed one by a tenth of a basis point would show P&amp;L on a perfectly hedged position. Smoothing fits such as Nelson-Siegel suit bond curves, where quotes are many and noisy " + refk('Bank for International') + ". "
-            "The spline links every pillar to every other, so the equations are solved together (least squares on all pillars), which also yields the Jacobian from zero-rate to par-rate risk (decision C2).")
+            f"The interpolation links neighbouring pillars, so the equations are solved together by Newton's method on all pillars ({S['ois_fit_ms']:.0f} ms), which also yields the Jacobian from zero-rate to par-rate risk (decision C2).")
         + P(f"Between pillars the quotes say nothing, and the interpolation decides. The generator's own curve tests that choice: its forward lies within {S['fwd_gap_bp']:.1f} bp of \\(f(t)\\) at every maturity. "
-            "What it cannot see is locality: bump the 10Y quote and the spline moves forwards at 2Y and 30Y too (details), so a 10Y hedge would report risk in other buckets. "
-            "Monotone convex interpolation " + refk('Hagan') + " keeps forwards smooth and nearly local; it is the decided replacement (decision C3), not built yet.")
+            "Monotone convex keeps forwards continuous and positive and nearly local: bump the 10Y quote and the forward moves mostly between the neighbouring pillars (details), "
+            "so a 10Y hedge reports its risk near 10Y (decision C3). The front is the weak spot: no quote fixes the curve over the two days before spot, so the 1W and 1M zeros carry a few tenths of a basis point of interpolation error.")
         + H("EURIBOR 6M: the projection curve")
         + P("A EURIBOR swap pays a 6-month unsecured interbank rate, which carries bank credit and liquidity and so sits above ESTR. "
             r"Since 2008 one curve cannot both discount at ESTR and project EURIBOR, so a second curve \(P_p\) projects the coupons while discounting stays on ESTR \(P\), with \(\tau = \tfrac12\):")
         + eq(r"S_i^{\text{IBOR}} = \frac{\sum_{k} \tau\, L(t_{k-1}, t_k)\, P(t_k)}{\sum_{j=1}^{T_i} P(j)}, \qquad L(s,t) = \frac{1}{\tau}\Big(\frac{P_p(s)}{P_p(t)} - 1\Big)")
-        + P(f"Same spline and solve, {S['n_proj']} quotes, error {S['proj_err']:.0e} bp. "
+        + P(f"Same interpolation and solve, {S['n_proj']} quotes, error {S['proj_err']:.0e} bp. "
             r"The gap between the two curves is the basis, \(b(T) = F_p(T, T+\tfrac12) - F_d(T, T+\tfrac12)\), the simple 6M forward on the projection curve minus the one on ESTR. "
             f"Today \\(b(5\\text{{Y}})\\) = {S['basis_5y']:.0f} bp. The quoted 5Y spread \\(S^{{\\text{{IBOR}}}}_{{5Y}} - S_{{5Y}}\\) has ranged from {be[1]:.0f} to {be[2]:.0f} bp ({be[0]:.0f} today): "
             "it widens and narrows on its own, which is why basis risk is worth reporting.")
@@ -908,18 +820,19 @@ def story(F, S):
                 f"On {fc['day']} 2Y ESTR moved {ex_(fc['ois2'])} bp, 10Y ESTR {ex_(fc['ois10'])} bp and 5Y EURIBOR {ex_(fc['ibr5'])} bp, so the 5Y basis moved {ex_(fc['bas5'])} bp, {inr(fc['bas5'])} its 1% to 99% range."
                 + (" On the day equities fell most the basis widened, a stress co-movement the joint draw keeps without estimating it." if spot_dn and bas_up and inr(fc['bas5']) == "outside" else ""))
             + fig("envelope", "scenario", "EUR ESTR quotes: 1% and 99% of the scenario changes per tenor, bp, unfiltered (HS) and rescaled (FHS)"))
-        + det("Details: key-rate risk, bootstrap arithmetic, government spread",
+        + det("Details: key-rate risk, par-rate arithmetic, government spread",
               P(f"Government bonds trade away from OIS by supply, liquidity and credit: today the 10Y EUR AAA par yield is \\(y^{{\\text{{gov}}}}_{{10Y}} = S_{{10Y}} + s\\) with \\(s\\) = {mn(ge['g'])} bp, one curve-level gap. "
-                "A bond will be priced off ESTR plus its own Z-spread, the constant spread that reprices it, which separates rate risk from spread risk (decision C5), not built yet."),
+                "A bond will be priced off ESTR plus its own Z-spread, the constant spread that reprices it, which separates rate risk from spread risk (decision C5); the Z-spread solve is built, bond positions come with the portfolio."),
               P(f"A three-factor model (level, slope, curvature) would be smoother than shocking quotes, but would flatter here: the generator builds rates from a Nelson-Siegel curve, so three components explain {S['pca3']:.2f}% of daily ESTR changes, "
                 "more than real curves allow " + refk('Litterman') + "."),
-              P(r"The spline is not local. After a 1 bp bump of the 10Y quote, log-linear discount factors move the forward by "
-                f"{loc['flat_in']:.1f} bp between 7Y and 12Y only; the spline also moves it {loc['spl_mid']:.1f} bp at 2Y to 7Y and {loc['spl_long']:.1f} bp past 12Y."),
+              P(r"Locality. After a 1 bp bump of the 10Y quote, log-linear discount factors move the forward by "
+                f"{loc['flat_in']:.1f} bp between 7Y and 12Y only; monotone convex moves it {loc['mc_in']:.1f} bp there, and at most {loc['mc_mid']:.1f} bp at 2Y to 7Y and {loc['mc_long']:.1f} bp past 12Y."),
               fig("ois_local", "fitted", r"Change in \(f(t)\), bp, after the 10Y quote + 1 bp"),
-              ex(f"Receive fixed on a 10Y swap at par, \\(K\\) = {eu['K10']:.4f}%, notional 100m. Annuity \\(A = \\sum_{{j=1}}^{{10}} P(j)\\) = {eu['A10']:.4f}. "
+              ex(f"Receive fixed on a 10Y swap at par, \\(K\\) = {eu['K10']:.4f}%, notional 100m. Annuity \\(A = \\sum_{{j=1}}^{{10}} a_j P(t_j)\\) = {eu['A10']:.4f}. "
                  f"Key-rate DV01 \\(\\approx -100\\text{{m}} \\times A \\times 1\\text{{bp}}\\) = {eu['kr_formula']:,.0f}; refitting gives {eu['kr']:,.0f}."),
-              ex(f"6M: \\(S\\) = {ef['S6']:.4f}%, \\(P(0.5) = 1/(1 + 0.5 \\times {ef['S6'] / 100:.6f})\\) = {ef['P6']:.6f}. "
-                 f"2Y: \\((1 - P(2))/(P(1) + P(2)) = (1 - {ef['P2']:.6f}) / ({ef['P1']:.6f} + {ef['P2']:.6f})\\) = {ef['S2_model']:.4f}%; quote {ef['S2']:.4f}%."),
+              ex(f"6M, one period: \\(a\\) = {ef['a6']:.6f}, \\(S = (P(t_s)/P(T) - 1)/a = ({ef['Ps6']:.6f}/{ef['Pe6']:.6f} - 1)/{ef['a6']:.6f}\\) = {ef['S6_model']:.4f}% "
+                 f"(the two payment discount factors cancel); quote {ef['S6']:.4f}%. "
+                 f"2Y: two annual periods with accruals {ef['a2'][0]:.6f} and {ef['a2'][1]:.6f}, model par {ef['S2_model']:.4f}%; quote {ef['S2']:.4f}%."),
               fig("govt", "canonical", "10Y government par yield minus 10Y OIS, bp", "AAA and SGB trade below OIS, UST above.")))
 
     # ---------------------------------------------------------------- 3 equity forward

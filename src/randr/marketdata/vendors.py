@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from .simulate import CCY_CAL, INDEX_CAL, MONEYNESS, VOL_TENORS, World, smile_vol, BONDS
+from randr.conventions.instruments import SWAPS, swap_legs, swap_par
 
 OIS_TENORS = {"1W": 7 / 360, "1M": 1 / 12, "3M": 0.25, "6M": 0.5, "9M": 0.75, "1Y": 1, "18M": 1.5, "2Y": 2,
               "3Y": 3, "4Y": 4, "5Y": 5, "7Y": 7, "10Y": 10, "12Y": 12, "15Y": 15, "20Y": 20, "30Y": 30}
@@ -41,35 +42,32 @@ def _long(dates, ticker, field, values, unit, ccy, digits, **extra):
     return df
 
 
+OIS_IDS = {"SEK": "SEK.OIS.SWESTR", "EUR": "EUR.OIS.ESTR", "USD": "USD.OIS.SOFR"}
+IBOR_IDS = {"SEK": "SEK.IRS.STIBOR3M", "EUR": "EUR.IRS.EURIBOR6M"}
+
+
 def _par_ois(w: World, ccy: str, tenors: dict) -> dict:
-    out = {}
-    for name, T in tenors.items():
-        if T < 1:
-            z = w.ois_zero(ccy, [T])[:, 0]
-            out[name] = (np.exp(z * T) - 1) / T
-        else:
-            pay = np.arange(1, int(round(T)) + 1, dtype=float)
-            if T % 1:
-                pay = np.concatenate([[T % 1], pay[:-1] + T % 1])
-            df = np.exp(-w.ois_zero(ccy, pay) * pay)
-            acc = np.diff(np.concatenate([[0.0], pay]))
-            out[name] = (1 - df[:, -1]) / (df * acc).sum(axis=1)
+    """OIS par rates on the quoted instruments' real schedules (A7), priced off the true NS curve of each day."""
+    conv = SWAPS[OIS_IDS[ccy]]
+    out = {name: np.empty(len(w.dates)) for name in tenors}
+    for i, d in enumerate(w.dates):
+        c = w.ois_curve(ccy, i)
+        for name in tenors:
+            out[name][i] = swap_par(swap_legs(d.date(), name, conv), c)
     return out
 
 
-def _par_ibor(w: World, ccy: str, float_tenor: float) -> dict:
-    ois = _par_ois(w, ccy, IBOR_SWAP_TENORS)
-    out = {}
-    for name, T in IBOR_SWAP_TENORS.items():
-        fixed = np.arange(1, int(round(T)) + 1, dtype=float)
-        if T % 1:
-            fixed = np.concatenate([[T % 1], fixed[:-1] + T % 1])
-        flt = np.arange(float_tenor, T + 1e-9, float_tenor)
-        dfx = np.exp(-w.ois_zero(ccy, fixed) * fixed)
-        dfl = np.exp(-w.ois_zero(ccy, flt) * flt)
-        ann = (dfx * np.diff(np.concatenate([[0.0], fixed]))).sum(axis=1)
-        spread_pv = (dfl * float_tenor * w.ibor_basis(ccy, flt)).sum(axis=1)
-        out[name] = ois[name] + spread_pv / ann
+def _par_ibor(w: World, ccy: str) -> dict:
+    """IBOR swap par rates (A7): the float leg pays the OIS simple forward of its own accrual (ACT/360) plus the true
+    basis at the accrual end; discounted on OIS."""
+    conv = SWAPS[IBOR_IDS[ccy]]
+    out = {name: np.empty(len(w.dates)) for name in IBOR_SWAP_TENORS}
+    for i, d in enumerate(w.dates):
+        c = w.ois_curve(ccy, i)
+        for name in IBOR_SWAP_TENORS:
+            l = swap_legs(d.date(), name, conv)
+            flt = ((c.df(l.ts) / c.df(l.te) - 1) + l.tau * w.basis_at(ccy, i, l.te)) * c.df(l.fp)
+            out[name][i] = flt.sum() / (l.a * c.df(l.tp)).sum()
     return out
 
 
@@ -130,8 +128,8 @@ def b_ois_swaps(w):
 
 def b_ibor_swaps(w):
     rows = []
-    for ccy, ticker, ft in (("SEK", "SEK_IRS_3M", 0.25), ("EUR", "EUR_IRS_6M", 0.5)):
-        for name, v in _par_ibor(w, ccy, ft).items():
+    for ccy, ticker in (("SEK", "SEK_IRS_3M"), ("EUR", "EUR_IRS_6M")):
+        for name, v in _par_ibor(w, ccy).items():
             rows.append(_long(w.dates, f"{ticker}_{name}", "mid", 100 * v, "pct", ccy, 4, tenor=name))
     return pd.concat(rows)
 
