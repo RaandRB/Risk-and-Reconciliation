@@ -11,6 +11,8 @@ wheels/
 # Generated: rebuild with the commands in README.md
 data/
 reports/
+# Built from OptionsDX data, which is not ours to publish
+config/real_smiles/
 
 # Claude Code: skills, agents and instructions stay local
 .claude/
