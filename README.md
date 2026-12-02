@@ -70,7 +70,7 @@ Every V2 item lives here and only here, with a stable id. Other files cite the i
 
 ```sh
 uv sync
-uv run python scripts/build_smile_library.py <dir>  # config/real_smiles (one-off; <dir>: raw end-of-day SPX option chains + parity forwards)
+uv run python scripts/build_smile_library.py <dir>  # config/real_smiles (one-off, not in the repo; <dir>: raw end-of-day SPX option chains + parity forwards, free download from optionsdx.com)
 uv run python scripts/generate_market_data.py      # data/raw + data/_generator_truth (seeded)
 uv run python scripts/build_canonical.py           # data/canonical + docs/universe.md
 uv run python scripts/build_market_dashboard.py    # reports/market_data.html
