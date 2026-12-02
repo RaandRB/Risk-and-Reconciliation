@@ -11,3 +11,7 @@ wheels/
 # Generated: rebuild with the commands in README.md
 data/
 reports/
+
+# Claude Code: skills, agents and instructions stay local
+.claude/
+CLAUDE.md
