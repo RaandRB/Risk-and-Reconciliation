@@ -1,4 +1,4 @@
-"""Build the market data monitor: reports/market_data.html (static, self-contained apart from the web font)."""
+"""Build the market data monitor: reports/market_data.html (static, self-contained)."""
 from pathlib import Path
 
 from randr.dashboard.market_data.build import build

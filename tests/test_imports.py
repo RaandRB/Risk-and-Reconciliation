@@ -11,11 +11,12 @@ LAYERS = {
     "marketdata": 1, "canonical": 2,
     "curves": 3,
     "forwards": 4, "surfaces": 4,
-    "market": 5,
+    "market": 5, "book": 5,
     "pricing": 6,
     "scenarios": 7,
-    "risk": 8, "explain": 8,
-    "dashboard": 9,
+    "risk": 8,
+    "explain": 9,
+    "dashboard": 10,
 }
 
 

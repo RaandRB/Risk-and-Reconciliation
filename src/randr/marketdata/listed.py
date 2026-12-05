@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import ndtr
 
-from .calendars import Calendars
+from randr.conventions.calendar import Calendars
 from .simulate import VOL_TENORS, World, ns_zero, smile_vol
 
 

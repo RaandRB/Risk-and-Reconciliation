@@ -3,35 +3,64 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<script>
-try { document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("color-scheme") ?? "light dark"; } catch (e) {}
-const _t = new URLSearchParams(location.search).get("theme"); if (_t === "light" || _t === "dark") document.querySelector('meta[name="color-scheme"]').content = _t;
-</script>
-<title>Market data monitor</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&display=swap">
+<title>RandR · Market data monitor</title>
+<!-- Theme mechanism: light by default, dark only from the toggle, no OS following, no flash. -->
+<meta name="color-scheme" content="light">
+<script>try{var s=localStorage.getItem("color-scheme");if(s)document.querySelector('meta[name="color-scheme"]').content=s}catch(e){}</script>
 <style>/*__CSS__*/</style>
 </head>
 <body>
-<div class="frame">
-  <header class="rail">
-    <div class="brand">
-      <h1>Market data</h1>
-      <p id="asof-short"></p>
+<header class="top"><div class="wrap">
+  <div class="brand">RandR<span>/</span>Market data monitor</div>
+  <div class="asof" id="asof"></div>
+  <div class="sp"></div>
+  <button type="button" class="theme-btn" id="theme"><span class="to-dark">Dark theme</span><span class="to-light">Light theme</span></button>
+</div></header>
+<main class="wrap">
+  <section class="verdict" aria-label="Verdict">
+    <h1 id="verdict"></h1>
+    <div class="stats" id="stats"></div>
+  </section>
+  <section class="sec" aria-labelledby="map-h">
+    <div class="sec-h">
+      <h2 id="map-h">What moved</h2>
+      <p class="cap">Each market's latest daily move, in σ of its own past year of daily moves. Click a market for its history.</p>
+      <div class="legend" aria-label="Colour key">
+        <span class="scale"><span>fall</span>&nbsp;<i class="sw" style="background:var(--d3)"></i><i class="sw" style="background:var(--d2)"></i><i class="sw" style="background:var(--d1)"></i><i class="sw" style="background:var(--calm)"></i><i class="sw" style="background:var(--u1)"></i><i class="sw" style="background:var(--u2)"></i><i class="sw" style="background:var(--u3)"></i>&nbsp;<span>rise</span></span>
+        <span>steps at 1σ, 2σ, 3σ; grey is within ±1σ</span>
+        <span><span class="flag" style="margin:0 4px 0 0">flag</span>data problem</span>
+        <span><span class="tag" style="margin:0 4px 0 0">2-day</span>spans a market holiday</span>
+      </div>
     </div>
-    <nav class="nav" aria-label="Sections"><ol id="nav"></ol></nav>
-    <div class="rail-foot">
-      <button type="button" class="theme-btn" id="theme-btn">
-        <span class="when-light">Switch to dark theme</span><span class="when-dark">Switch to light theme</span>
-      </button>
-      <p>Read from data/raw. Built <span id="built"></span>.</p>
+    <div class="map" id="map"></div>
+  </section>
+  <section class="sec ops" aria-label="Feeds and data issues">
+    <div class="panel">
+      <h2>Feed arrivals today</h2>
+      <p class="cap" id="arr-cap"></p>
+      <div id="arr"></div>
     </div>
-  </header>
-  <main id="main"></main>
-</div>
-<script>/*__PLOTLY__*/</script>
+    <div class="panel">
+      <h2 id="iss-h"></h2>
+      <p class="cap" id="iss-cap"></p>
+      <div id="iss"></div>
+      <h3 style="font-size:13px;font-weight:600;margin:14px 0 4px">Latest</h3>
+      <div id="iss-list"></div>
+    </div>
+  </section>
+  <section class="sec" aria-labelledby="det-h">
+    <div class="sec-h"><h2 id="det-h">By desk</h2><p class="cap">Latest values, changes and history for each desk.</p></div>
+    <div class="tabs" id="tabs" role="tablist" aria-label="Desk">
+      <span class="seg" id="rng" role="group" aria-label="History range"><button type="button" data-r="365" aria-pressed="true">1Y</button><button type="button" data-r="99999" aria-pressed="false">5Y</button></span>
+    </div>
+    <div id="panels"></div>
+  </section>
+  <footer>Synthetic data from invented vendors. σ is the root-mean-square of the past 250 daily moves (percent changes for equities and FX, plain differences otherwise). FX sanity checks are levels compared with their own past year.</footer>
+</main>
+<dialog id="dlg" aria-labelledby="dlg-t">
+  <div class="dlg-h"><div><h2 id="dlg-t"></h2><p class="cap" id="dlg-s"></p></div><button type="button" class="x" id="dlg-x">Close</button></div>
+  <div class="dlg-b" id="dlg-b"></div>
+</dialog>
 <script>const DATA = "__DATA__";</script>
 <script>/*__APP__*/</script>
 </body>

@@ -1,0 +1,557 @@
+# Curves, forwards and the day's market. OWNER: curves writer. The first output is the worked example of the schema.
+outputs:
+  - id: ois-curve
+    title: OIS discount curve
+    gist: One zero curve per currency that reprices every quoted overnight-swap rate of the day exactly, and discounts every cash flow in the system.
+    inputs: [clean-market, conventions]
+    stored: [data/derived/curves.parquet]
+    derivation:
+      from:
+        - id: clean-market
+          gives: "Cleaned OIS par swap quotes $q^{\\text{quote}}_i$ at quoted tenors for each currency."
+        - id: conventions
+          gives: "Swap schedules, day-count year fractions $a_k$, and curve times $t_k = (d_k - d_0)/365$."
+      steps:
+        - phase: "I. Turn par quotes into dated cash flows"
+          why: "A quoted OIS rate is the fixed rate of a swap on a real calendar. Convert each tenor into rolled accrual and payment dates, year fractions $a_k$, and curve times $t_k$."
+          output: ois-curve
+          include: [1]
+        - phase: "II. Parameterise the curve and express par rates"
+          why: "Because an overnight swap projects and discounts on the same curve, its par rate $q(P)$ is a ratio of discount-factor expressions. Interpolate pillar zero rates $z_i$ with Hagan–West monotone convex so $P(0, t) = e^{-z(t)t}$ stays smooth with positive forwards."
+          output: ois-curve
+          include: [2, 3]
+        - phase: "III. Solve all pillars jointly and retain the Jacobian"
+          why: "Longer quotes depend on all earlier pillars, so solve every pillar simultaneously by Newton's method until model par rates match quotes, and keep the Jacobian $J = \\partial q / \\partial z$ for par-quote sensitivities."
+          output: ois-curve
+          include: [4, 5]
+    steps:
+      - title: A quote becomes dated cash flows
+        in: A par quote $q$ at a tenor such as 18M or 10Y, and the currency's swap conventions.
+        out: For each quote, the accrual fractions $a_k$ and the curve times $t_k$ of its payments.
+        text: |
+          A quoted OIS rate is the fixed rate of a real swap, so it has real dates. The swap starts two business days after the valuation date on the currency's calendar, runs for the tenor, and pays on the dates the schedule gives, rolled to business days. Each period is turned into a year fraction on the leg's day count, and each date into a curve time on ACT/365F from the valuation date.
+        math: |
+          t(d) = \frac{d - d_0}{365}, \qquad a_k = \mathrm{yf}(s_k, e_k)
+        code:
+          - fn: randr.conventions.instruments.OIS
+            expect: ["CCY_CALENDAR[ccy], 2, Leg(12"]
+            note: Spot lag 2 business days, annual fixed and floating legs on ACT/360, payment 2 days after accrual end; below one year a single period.
+          - fn: randr.conventions.instruments.swap_legs
+            from: cal = calendar
+            note: Dates are built backward from maturity, then rolled; this is the only place a quote gets its dates.
+        uses: [randr.conventions.schedule.schedule, randr.conventions.daycount.yf, randr.conventions.daycount.times]
+      - title: The par rate of a swap on a curve
+        in: A curve $P(0,t)$ (the unknown) and the dated cash flows of one quote.
+        out: The par rate the curve implies for that quote.
+        text: |
+          The par rate is the fixed rate that makes the swap worth zero: the value of the floating payments divided by the value of one unit paid on the fixed schedule (the annuity). For an overnight swap the floating payment over a period is the compounded overnight rate, which on one curve equals $P(s)/P(e) - 1$, so one curve both projects and discounts.
+        math: |
+          q(P) = \frac{\sum_j \left(\dfrac{P(0,t^s_j)}{P(0,t^e_j)} - 1\right) P(0,t^p_j)}{\sum_k a_k \, P(0,t_k)}
+        code:
+          - fn: randr.curves.fit._Pack.par
+          - fn: randr.conventions.instruments.swap_par
+            expect: ["flt", "ann"]
+        uses: [randr.curves.curve.Curve, randr.curves.curve.Curve.zero]
+      - title: Between pillars, monotone convex
+        in: The zero rates $z_i$ at the pillars (the last accrual end of each quote).
+        out: A discount factor $P(0,t)=e^{-y(t)}$ at any time, with $y(t) = z(t)\,t$.
+        text: |
+          Pillar discount factors are exactly the inputs; between pillars the curve is drawn by the Hagan and West monotone-convex rule on the discrete forwards, which keeps forwards positive and the curve smooth where the quotes are smooth. After the last pillar the forward is held flat.
+        math: |
+          f^{d}_i = \frac{y_i - y_{i-1}}{t_i - t_{i-1}}, \qquad P(0,t) = e^{-y(t)}
+        code:
+          - fn: randr.curves.interp.MonotoneConvex.y
+          - fn: randr.curves.curve.Curve.df
+        uses: [randr.curves.interp.LogLinearDF, randr.curves.curve.Curve.fwd, randr.curves.curve.Curve.simple_fwd]
+        checks: [ois-mc-collar]
+      - title: One global Newton solve
+        in: The par quotes $q_i$ and a first guess $z = q$.
+        out: The pillar zeros $z$ with every model par rate equal to its quote.
+        text: |
+          All pillars are solved together, not one after another, because each quote depends on every shorter pillar. Newton's method steps $z$ by the Jacobian of the par rates until the largest error is below the tolerance.
+        math: |
+          z \leftarrow z - J^{-1}\,\big(q(z) - q^{\text{quote}}\big), \qquad J_{ij} = \frac{\partial q_i}{\partial z_j}
+        code:
+          - fn: randr.curves.fit._newton
+            from: z = z0.copy()
+            note: The step uses a two-point Jacobian; the Jacobian kept for sensitivities uses a five-point stencil.
+          - fn: randr.curves.fit.fit_ois
+            from: legs, order
+        checks: [curve-reprices-quotes]
+      - title: Keep the Jacobian for par sensitivities
+        in: The solved curve and the Jacobian $J$ at the solution.
+        out: A `Fit`, from which the sensitivity of any value to each par quote follows with no refit.
+        text: |
+          Risk later bumps par quotes. Because $J$ is kept, the sensitivity to the quotes follows from the sensitivity to the zeros by one linear solve.
+        math: |
+          \frac{\partial V}{\partial q} = \frac{\partial V}{\partial z}\,J^{-1}
+        code:
+          - fn: randr.curves.fit.Fit.par_sens
+  - id: ibor-curve
+    title: IBOR projection curve
+    gist: For EUR (EURIBOR 6M) and SEK (STIBOR 3M), a second zero curve that projects the floating rates of IBOR swaps while discounting stays on the currency's [[o:ois-curve]].
+    inputs: [clean-market, conventions, ois-curve]
+    stored: [data/derived/curves.parquet]
+    derivation:
+      from:
+        - id: clean-market
+          gives: "Cleaned IBOR swap par quotes $q^{\\text{quote}}_i$ for EURIBOR 6M and STIBOR 3M."
+        - id: conventions
+          gives: "Index-specific swap schedules, day-count fractions $a_k$, and payment times $t_k$."
+        - id: ois-curve
+          gives: "The currency's fitted OIS discount curve $P_d(0, t)$."
+      steps:
+        - phase: "I. Build dated legs for each IBOR swap quote"
+          why: "Each IBOR swap quote uses its own index's spot lag, payment frequency, and day counts. Build its fixed and floating schedules and order quotes by final accrual end."
+          output: ibor-curve
+          include: [1]
+        - phase: "II. Express dual-curve par rates"
+          why: "Floating coupons are projected from the unknown IBOR curve $P_p$ while every cash flow is discounted on the fixed OIS curve $P_d$, separating projection from discounting by the IBOR–OIS spread."
+          output: ibor-curve
+          include: [2]
+        - phase: "III. Solve projection zeros and retain the Jacobian"
+          why: "With $P_d$ held fixed, solve all projection pillar zeros jointly by Newton's method until model par rates match quotes, and retain $J = \\partial q / \\partial z$ for par-quote sensitivities."
+          output: ibor-curve
+          include: [3, 4]
+    steps:
+      - title: An IBOR swap quote becomes dated legs
+        in: The day's par quotes of an IBOR swap curve at their tenors, and that curve's swap conventions.
+        out: For each quote, the same dated legs as for an overnight swap (fixed accruals and payment times, floating accrual start and end times), ordered by pillar.
+        text: |
+          An IBOR swap is built the same way as an overnight swap, only with the conventions of its own index (`SWAPS` holds one set per curve id): its own spot lag, payment frequency and day counts. The quotes are sorted by the last accrual end of each swap, which is the pillar where the curve will be unknown.
+        code:
+          - fn: randr.curves.fit._legs
+        uses: [randr.conventions.instruments.SWAPS, randr.conventions.instruments.swap_legs, randr.conventions.instruments.SwapLegs]
+      - title: Project on one curve, discount on another
+        in: A projection curve $P_p$ (the unknown), the fixed discount curve $P_d$ of the currency's OIS, and the legs.
+        out: The par rate each quote has on that pair of curves.
+        text: |
+          The floating coupon of a period is read off the projection curve, $P_p(s)/P_p(e) - 1$, which is the accrual times the forward IBOR rate. Every payment is then discounted on the OIS curve, not on the projection curve. This is why two curves are needed: the rate that sets the coupon and the rate that discounts it differ by the IBOR-OIS spread.
+
+          The code is the same function as for an overnight swap, called with two different curves instead of one.
+        math: |
+          q(P_p; P_d) = \frac{\sum_j \left(\dfrac{P_p(0,t^s_j)}{P_p(0,t^e_j)} - 1\right) P_d(0,t^p_j)}{\sum_k a_k \, P_d(0,t_k)}
+        code:
+          - fn: randr.curves.fit._Pack.par
+      - title: Solve for the projection zeros only
+        in: The par quotes $q_i$, the OIS curve held fixed, and the projection zeros $z$ (first guess $z = q$).
+        out: A projection curve whose model par rate equals each quote, and the `Fit` holding the Jacobian.
+        text: |
+          The OIS curve has already been fitted to its own quotes, so here only the projection zeros move. The solve is the same global Newton iteration as for [[o:ois-curve]]; the Jacobian is now of the par rates with respect to the projection zeros alone, with the discount curve fixed.
+        math: |
+          z \leftarrow z - J^{-1}\,\big(q(z; P_d) - q^{\text{quote}}\big), \qquad J_{ij} = \frac{\partial q_i}{\partial z_j}
+        code:
+          - fn: randr.curves.fit.fit_proj
+            expect: ["pack.par(disc, Curve(t, z, interp))"]
+        checks: [ibor-reprices-quotes]
+      - title: Par sensitivities
+        in: The fitted projection curve and its Jacobian.
+        out: The sensitivity of a value to each IBOR par quote.
+        text: |
+          As for the OIS curve, one linear solve with the kept Jacobian turns a sensitivity to the projection zeros into a sensitivity to the par quotes. A move of an OIS quote also moves the IBOR curve, because the discounting changes; that effect is not in this Jacobian, it appears when the whole market is refitted from a bumped snapshot ([[o:daily-market]]).
+        math: |
+          \frac{\partial V}{\partial q} = \frac{\partial V}{\partial z}\,J^{-1}
+        code:
+          - fn: randr.curves.fit.Fit.par_sens
+  - id: bond-zspread
+    title: Bond Z-spreads
+    gist: For each bond, the one constant spread over its currency's OIS curve that reprices the bond's quoted dirty price. It is the bond's own risk factor.
+    inputs: [clean-market, conventions, ois-curve]
+    stored: [data/derived/zspread.parquet]
+    derivation:
+      from:
+        - id: clean-market
+          gives: "Cleaned bond dirty price quotes $D^{\\text{quote}}$ and print dates."
+        - id: conventions
+          gives: "Bond coupon schedule rules and ACT/ACT ICMA year fractions."
+        - id: ois-curve
+          gives: "The currency's OIS discount curve $P(0, t)$."
+      steps:
+        - phase: "I. Filter live bonds and generate remaining cash flows"
+          why: "Keep only unmatured bonds with a recent price print, then roll coupon dates backward from maturity to obtain remaining cash-flow amounts $A_i$ and curve times $t_i$."
+          output: bond-zspread
+          include: [4, 1]
+        - phase: "II. Discount on OIS plus a constant spread and solve"
+          why: "Discount each payment by $P(0, t_i) e^{-z t_i}$ and solve the monotone, convex equation $D(z) = D^{\\text{quote}}$ by Newton's method for the bond's Z-spread $z$."
+          output: bond-zspread
+          include: [2, 3]
+    steps:
+      - title: A bond becomes dated cash flows
+        in: The bond's terms (coupon, maturity, frequency, currency, issue date) and the valuation date.
+        out: The curve times and amounts of the remaining payments per 100 nominal, and the accrued interest.
+        text: |
+          Coupon dates are counted backward from maturity, rolled to the next business day of the currency, and the coupon of a period is the annual coupon times the ACT/ACT ICMA year fraction. The last payment also returns the 100 of nominal. A coupon dated on the valuation date has already been paid. The bond is valued on the day itself, with no settlement lag.
+        math: |
+          \text{amount}_i = c \cdot \mathrm{yf}_{\text{ICMA}}(s_i, e_i) \;(+\,100 \text{ at maturity}), \qquad t_i = \frac{d_i - d_0}{365}
+        code:
+          - fn: randr.curves.bonds.bond_cashflows
+        uses: [randr.conventions.instruments.bond_flows, randr.conventions.instruments.BondFlows, randr.conventions.instruments.BondTerms]
+      - title: Dirty price on the curve plus a spread
+        in: The cash flows, the OIS curve $P(0,t)$ and a spread $z$.
+        out: The dirty price of the bond.
+        text: |
+          Each payment is discounted on the OIS curve and then by one extra continuous rate $z$, the same for every payment of the bond. With $z = 0$ the bond would be priced as if it were as safe as the swap curve; the spread is what the market adds on top.
+        math: |
+          D(z) = \sum_i A_i \, P(0,t_i)\, e^{-z\, t_i}
+        code:
+          - fn: randr.curves.bonds.dirty
+      - title: Solve for the spread that hits the quote
+        in: The quoted dirty price and the discounted cash flows $P_i = A_i P(0,t_i)$.
+        out: The Z-spread $z$.
+        text: |
+          The price falls with $z$ and is convex in it, so Newton's method started at $z = 0$ converges in a few steps. It stops when the step is below the tolerance, or after 50 steps.
+        math: |
+          z \leftarrow z - \frac{D(z) - D^{\text{quote}}}{D'(z)}, \qquad D'(z) = -\sum_i t_i\, P_i\, e^{-z t_i}
+        code:
+          - fn: randr.curves.bonds.zspread
+            expect: ["range(50)", "tol: float = 1e-13"]
+        checks: [bond-zspread-converges]
+      - title: Which bonds get a spread
+        in: Every bond's price history up to the day, and its terms.
+        out: One quoted dirty price per live bond, and a flag where the price is an earlier day's.
+        text: |
+          A bond that matures on or before the day is dropped, because nothing is left to carry. A bond with no print in the last {{randr.market.snapshot.MAX_GAP_DAYS}} days is left out as well. If its last print is older than the day, because its market was closed, that print is used and the bond is flagged stale.
+        code:
+          - fn: randr.market.snapshot.make_snapshot
+            from: bonds = []
+            to: bonds = tuple(bonds)
+        checks: [bond-redeemed-drop, bond-no-print-drop, snapshot-stale-flag]
+  - id: forwards
+    title: Equity and FX forwards
+    gist: The forward of each index from its spot, its implied dividends and the OIS curve, and the FX forward by covered interest parity. They are the forwards every option price is quoted against.
+    inputs: [clean-market, ois-curve]
+    derivation:
+      from:
+        - id: clean-market
+          gives: "Equity index spots $S$, annual implied dividend points $D_y$, ex-dividend history, and FX spot rates."
+        - id: ois-curve
+          gives: "OIS discount curves $P(0, t)$ for all currencies."
+      steps:
+        - phase: "I. Calibrate the seasonal dividend profile without look-ahead"
+          why: "Vendor dividends are quoted per calendar year, but discounting depends on payment month. Estimate monthly weights $w_m$ from ex-dividend history up to the valuation (or as-of) date, falling back to $1/12$ when history is sparse."
+          output: forwards
+          include: [1, 2]
+        - phase: "II. Discount dividends and compute equity forwards"
+          why: "Discount each future monthly dividend $D_y w_m$ on the OIS curve to get $\\mathrm{PV}_{\\text{div}}(T)$, then grow $S - \\mathrm{PV}_{\\text{div}}(T)$ to $T$ for the equity forward $F(T)$ and its equivalent continuous yield $q(T)$."
+          output: forwards
+          include: [3, 4, 5]
+        - phase: "III. Compute FX forwards by covered interest parity"
+          why: "With no cross-currency basis, the FX forward $F(T)$ equals the spot rate scaled by the ratio of foreign to domestic OIS discount factors."
+          output: forwards
+          include: [6]
+    steps:
+      - title: When in the year dividends are paid
+        in: The index's daily ex-dividend points up to the day.
+        out: Twelve monthly shares that sum to one.
+        text: |
+          The vendor quotes dividends per calendar year, not per month, and the month matters for discounting. The year's quote is spread over the months in the proportions the index's own history has paid them. Dividends are taken as paid on the 15th of the month.
+        math: |
+          w_m = \frac{\sum_{d \in m} \text{points}_d}{\sum_{d} \text{points}_d}, \qquad \sum_{m=1}^{12} w_m = 1
+        code:
+          - fn: randr.forwards.equity.div_profile
+        checks: [forwards-profile-flat-if-empty]
+      - title: A day never sees its own future
+        in: The ex-dividend history, the day $t$ and the view date (as_of) if there is one.
+        out: A profile per index, calibrated only on history up to the day.
+        text: |
+          The profile of day $t$ is calibrated on the ex-dividend points up to $t$ (and up to the as-of date if that is earlier). With less than {{randr.market.snapshot.PROFILE_MIN_DAYS}} days of history the profile is flat, since a month with no history would read as "no dividend then".
+        code:
+          - fn: randr.market.snapshot.profiles
+        checks: [snapshot-profile-flat, snapshot-no-future]
+      - title: Present value of the dividends to a horizon
+        in: Index points per calendar year, the profile, the OIS curve, a horizon $T$ and the day.
+        out: The present value, in index points, of the dividends paid after the day and up to $T$.
+        text: |
+          Each month's dividend is its year's points times its share. A payment counts if it falls after the day and no later than $T$; it is discounted on the OIS curve at its payment time.
+        math: |
+          \mathrm{PV}_{\text{div}}(T) = \sum_{y,m:\; 0 < \tau_{y,m} \le T} D_y \, w_m \, P(0,\tau_{y,m}), \qquad \tau_{y,m} = \frac{\text{15th of month } m \text{ of } y - d_0}{365.25}
+        code:
+          - fn: randr.forwards.equity.pv_divs
+            expect: ["365.25"]
+            note: The payment time is counted in days over 365.25, while the curve's own time axis is days over 365.
+      - title: The equity forward
+        in: Spot $S$, the present value of dividends, and the OIS discount factor to $T$.
+        out: The forward $F(T)$ for the index.
+        text: |
+          Buying the index forward is the same as holding it without its dividends and paying for it at $T$. So the forward is the spot less the present value of the dividends, grown at the OIS rate. Listed futures are a check on this number, never an input.
+        math: |
+          F(T) = \frac{S - \mathrm{PV}_{\text{div}}(T)}{P(0,T)}
+        code:
+          - fn: randr.forwards.equity.forward
+      - title: The same forward as a dividend yield
+        in: The spot, the present value of dividends, and $T$.
+        out: The continuous dividend yield a flat-yield forward would need to match.
+        text: |
+          Some quantities are easier to read as a yield. This is the $q$ for which $S e^{-qT}$ equals the spot less the dividends, which is what a flat-yield forward would use.
+        math: |
+          q(T) = -\frac{1}{T}\ln\!\left(1 - \frac{\mathrm{PV}_{\text{div}}(T)}{S}\right)
+        code:
+          - fn: randr.forwards.equity.implied_yield
+      - title: The FX forward
+        in: The spot quoted as domestic currency per unit of foreign, and the OIS curves of both currencies.
+        out: The forward exchange rate at $T$.
+        text: |
+          One unit of foreign currency grows at the foreign rate, and its worth in domestic currency is the spot. Equating it with the domestic investment gives covered interest parity. There is no cross-currency basis in this system.
+        math: |
+          F(T) = S\,\frac{P_{\text{for}}(0,T)}{P_{\text{dom}}(0,T)}
+        code:
+          - fn: randr.forwards.fx.fx_forward
+  - id: daily-market
+    title: The day's market
+    gist: One Market object per day, holding the five swap curves, the bond Z-spreads, the forwards and a volatility surface for each index, all built from one snapshot of that day's quotes. The daily batch stores the day's results.
+    inputs: [clean-market, conventions, ois-curve, ibor-curve, bond-zspread, forwards, vol-surface]
+    stored: [data/derived/curves.parquet, data/derived/zspread.parquet, data/derived/vol_grid.parquet, data/derived/svi_jw.parquet, data/derived/vol_checks.parquet]
+    derivation:
+      from:
+        - id: clean-market
+          gives: "Cleaned quotes for swaps, bonds, equity spots, dividends, FX, and fixings."
+        - id: ois-curve
+          gives: "OIS curve fitter producing discount curves $P(0, t)$ and Jacobians."
+        - id: ibor-curve
+          gives: "IBOR projection curve fitter conditioned on the currency's OIS curve."
+        - id: bond-zspread
+          gives: "Bond Z-spread solver against the currency's OIS curve."
+        - id: forwards
+          gives: "Equity forwards $F(T)$ and FX forwards from spot, dividends, and OIS curves."
+        - id: vol-surface
+          gives: "Continuous volatility surfaces $\\sigma(K, T)$ rebuilt from repaired total-variance grids."
+      steps:
+        - phase: "I. Freeze the day's market snapshot"
+          why: "Gather the latest non-stale print on or before the day (and as-of date) into an immutable `Snapshot` so risk bumps can perturb one quote without data leakage."
+          output: daily-market
+          include: [1, 2]
+        - phase: "II. Fit curves and bond spreads in dependency order"
+          why: "Fit the three OIS curves first on their own quotes, then the two IBOR projection curves against OIS, and finally each live bond's Z-spread."
+          output: ois-curve
+          include: [4]
+        - output: ibor-curve
+          include: [3]
+        - output: bond-zspread
+          include: [3]
+        - output: daily-market
+          include: [3]
+        - phase: "III. Attach forwards and vol surfaces to form the Market"
+          why: "Pair each index's repaired total-variance grid with its forward curve $F(T)$ to build its `Surface`, and expose all curves, forwards, and par-error diagnostics through one `Market` object."
+          output: daily-market
+          include: [4, 5]
+    steps:
+      - title: A day's quotes become a snapshot
+        in: "The cleaned tables for the days up to the day: swap quotes, index closes, implied dividends, bond prices, FX spots and rate fixings."
+        out: A frozen `Snapshot` with par quotes per curve, bond quotes, spots, dividend points and profile, FX, fixings, and the list of quotes older than the day.
+        text: |
+          Every number a market needs sits in one immutable object, so a risk bump is a copy with one number changed and nothing else can leak in. For each quote the latest print on or before the day is taken. If it is not from the day itself, its date goes into the stale list. Fixings are the last published value up to the day.
+        code:
+          - fn: randr.market.snapshot.Snapshot
+          - fn: randr.market.snapshot.make_snapshot
+            from: par = {}
+            to: stale[b] = r.date
+            note: Only the curve, index and bond blocks are shown; dividends, FX and fixings follow the same last-print rule.
+        uses: [randr.market.snapshot.BondQuote]
+        checks: [snapshot-stale-flag, snapshot-gap-raise]
+      - title: The view as it stood on a date
+        in: A day and, optionally, an as-of date.
+        out: The snapshot with its volatility grids filled in.
+        text: |
+          Without an as-of date the snapshot is the final data with the stored grids of the daily batch. With one, a correction published after that date is not seen and the grids are recomputed from the quotes as then seen. In both cases the snapshot of day $t$ depends on data up to $t$ only.
+        code:
+          - fn: randr.market.snapshot.load_snapshot
+        checks: [snapshot-no-future]
+      - title: Fit the curves and spreads
+        in: A snapshot.
+        out: The five curve fits and one Z-spread per bond.
+        text: |
+          Curves are fitted in order. The three OIS curves first, each on its own quotes. The two IBOR curves next, because each is discounted on its currency's OIS curve. Bond Z-spreads last, against the OIS curve of the bond's currency.
+        code:
+          - fn: randr.market.market.build_market
+            to: z = {
+        uses: [randr.curves.fit.fit_ois, randr.curves.fit.fit_proj, randr.curves.bonds.zspread]
+      - title: Attach a surface to each index
+        in: The snapshot's repaired total-variance grids and the index forwards.
+        out: A volatility surface per index that reads the grid in log-moneyness against the forward of the day.
+        text: |
+          The grid is stored in log-moneyness relative to the forward. So the surface gets the day's forward as a function of maturity, from [[o:forwards]], and prices any strike and expiry against it. If the snapshot has no grids (the batch has not run), no surface is built.
+        code:
+          - fn: randr.market.market.build_market
+            from: m = Market(snap, fits, z)
+        uses: [randr.surfaces.surface.Surface]
+      - title: What the Market answers
+        in: A Market.
+        out: Curves by id or currency, index and FX forwards, a bond's model dirty price, and the worst par error.
+        text: |
+          The Market is the one object pricers read. It holds no numbers of its own, only those of the snapshot and the fits. Its par error is the largest gap between a fitted curve and the quote it was fitted to, over all curves; it is the market's own report on how well it repriced its inputs.
+        math: |
+          \varepsilon = \max_{c,\,i}\,\left| q_i^{c}(z^{c}) - q_i^{c,\text{quote}} \right|
+        code:
+          - fn: randr.market.market.Market
+        checks: [curve-reprices-quotes, market-par-error]
+      - title: The daily batch
+        in: Every equity day of the cleaned vol surface table.
+        out: The stored rows of the day, one table each for curves, Z-spreads, SVI fits, vol grids and grid checks.
+        text: |
+          The batch builds the day's snapshot and market, and writes what the models need later, so a risk run reads a day instead of refitting it. A day depends only on its own data, so days run in parallel and a day computed alone agrees with the same day in a batch. Only days not yet stored are computed, and a table written by older model code is recomputed whole.
+        code:
+          - fn: randr.market.batch.day
+            to: out["zspread"]
+          - fn: randr.market.batch.run_daily
+            from: vs_all = canon.load
+            to: return dict(days=0)
+        checks: [batch-skip-stored, batch-no-spot-drop]
+checks:
+  - id: curve-reprices-quotes
+    title: The fitted curve reprices every quote
+    kind: diagnostic
+    tests: Each model par rate is compared with the quote it was fitted to.
+    math: \max_i \left| q_i(z) - q_i^{\text{quote}} \right|
+    tolerance: Newton stops when the largest error is below 1e-16 or the step is below 1e-15, after at most 30 iterations.
+    on_fail: Nothing raises. The residual is kept on the fit, written to the stored curves table (column resid) and reported by the market as its par error.
+    code:
+      fn: randr.curves.fit._newton
+      from: z = z0.copy()
+      expect: ["tol=1e-16", "max_iter=30", "1e-15"]
+  - id: ois-mc-collar
+    title: Monotone convex keeps forwards positive
+    kind: repair
+    tests: Whether every discrete forward between pillars is positive, so that node forwards may be collared.
+    math: 0 \le f_i \le 2\min\left(f^{d}_i, f^{d}_{i+1}\right)
+    tolerance: Applies when every discrete forward is above 0 (exact comparison). Interior node forwards are clipped to the interval; the two ends to $[0, 2 f^d]$ of the nearest segment.
+    on_fail: Nothing raises. With any discrete forward at or below zero, as with negative rates, the clip is skipped and the node forwards stay as the length-weighted averages.
+    code:
+      fn: randr.curves.interp.MonotoneConvex
+      from: "if (fd > 0).all():"
+      to: f[n] = np.clip
+  - id: ibor-reprices-quotes
+    title: The IBOR curve reprices every quote
+    kind: diagnostic
+    tests: Each model par rate of the IBOR swaps, on the projection curve discounted on the OIS curve, is compared with its quote.
+    math: \max_i \left| q_i(z; P_d) - q_i^{\text{quote}} \right|
+    tolerance: Same Newton rule as the OIS curve, so the solve stops when the largest error is below 1e-16 or the step below 1e-15, after at most 30 iterations.
+    on_fail: Nothing raises. The residual is kept on the fit, stored in the curves table (column resid) and counted in the market's par error.
+    code:
+      fn: randr.curves.fit.fit_proj
+      from: z, J, r, it
+      expect: ["_newton"]
+  - id: bond-zspread-converges
+    title: The Z-spread solve has converged
+    kind: diagnostic
+    tests: That the Newton step on the dirty price has fallen below the tolerance.
+    math: \left| \frac{D(z) - D^{\text{quote}}}{D'(z)} \right| < 10^{-13}
+    tolerance: Step below 1e-13 stops the loop; at most 50 steps.
+    on_fail: Nothing raises and nothing is flagged. After 50 steps the last value of $z$ is returned as it stands.
+    code:
+      fn: randr.curves.bonds.zspread
+      from: z = 0.0
+  - id: bond-redeemed-drop
+    title: A redeemed bond is dropped
+    kind: drop
+    tests: Whether the bond's maturity is on or before the day.
+    math: T_{\text{mat}} \le d_0
+    tolerance: Maturity on or before the day, a date comparison.
+    on_fail: The bond is left out of the snapshot, so it gets no Z-spread that day.
+    code:
+      fn: randr.market.snapshot.make_snapshot
+      from: if bt[b].maturity
+      to: continue
+  - id: bond-no-print-drop
+    title: A bond with no recent price is dropped
+    kind: drop
+    tests: Whether the bond has any print within the allowed gap before the day.
+    math: d_0 - d_{\text{last print}} \le G
+    tolerance: The gap G is {{randr.market.snapshot.MAX_GAP_DAYS}} days.
+    on_fail: The lookup error for that bond is caught and the bond is left out of the day.
+    code:
+      fn: randr.market.snapshot.make_snapshot
+      from: "try:"
+      to: continue
+  - id: snapshot-stale-flag
+    title: A quote older than the day is flagged stale
+    kind: flag
+    tests: Whether the print used for a curve, index or bond has the date of the day.
+    math: d_{\text{print}} \ne d_0
+    tolerance: Any difference between the print's date and the day. The print must still be within the allowed gap, see the gap check.
+    on_fail: The older print is used and its date is stored in the snapshot's stale list under the quote's name.
+    code:
+      fn: randr.market.snapshot.make_snapshot
+      from: "if q.date.iloc[0] != t:"
+      to: stale[cid] = q.date.iloc[0]
+  - id: snapshot-gap-raise
+    title: A quote that is missing for too long raises
+    kind: raise
+    tests: That every curve, index and dividend quote has a print within the allowed gap before the day.
+    math: d_0 - d_{\text{last print}} \le G
+    tolerance: G is {{randr.market.snapshot.MAX_GAP_DAYS}} days.
+    on_fail: A LookupError naming the missing quote and the day is raised, and the snapshot is not built. For bonds the error is caught and the bond dropped.
+    code:
+      fn: randr.market.snapshot._last
+  - id: snapshot-profile-flat
+    title: Too little dividend history gives a flat profile
+    kind: repair
+    tests: Whether the ex-dividend history up to the day spans enough days to show every month.
+    math: d_{\text{last}} - d_{\text{first}} \ge 365 \quad\text{else}\quad w_m = \tfrac{1}{12}
+    tolerance: A span of at least {{randr.market.snapshot.PROFILE_MIN_DAYS}} days, and some history.
+    on_fail: Nothing raises. The profile is set to one twelfth in every month.
+    code:
+      fn: randr.market.snapshot.profiles
+      from: out[u] =
+  - id: snapshot-no-future
+    title: The day does not see its own future
+    kind: gate
+    tests: That neither the dividend profile nor the quotes of day t use data dated after t or published after the as-of date.
+    math: \text{history} \subseteq \{ d \le \min(t, \text{as\_of}) \}
+    tolerance: Exact date comparison, with the end of the as-of day as the cut for publication time.
+    on_fail: Nothing is raised; later data is not read, so it cannot enter.
+    code:
+      fn: randr.market.snapshot.profiles
+      from: end = pd.Timestamp(t)
+      to: d = d[d.index <= end]
+  - id: forwards-profile-flat-if-empty
+    title: An empty dividend history gives a flat profile
+    kind: repair
+    tests: Whether the history carries any dividend at all.
+    math: \sum_d \text{points}_d \le 0 \;\Rightarrow\; w_m = \tfrac{1}{12}
+    tolerance: A total of zero or less.
+    on_fail: Nothing raises. The profile is one twelfth in each month.
+    code:
+      fn: randr.forwards.equity.div_profile
+      from: if m.sum()
+      to: return np.full
+  - id: market-par-error
+    title: The market reports its worst par error
+    kind: diagnostic
+    tests: The largest absolute difference between model par rate and quote, over every curve and pillar of the day.
+    math: \varepsilon = \max_{c,i} \left| \mathrm{resid}^{c}_i \right|
+    tolerance: No threshold in the code. The value is the stored residual, decimal.
+    on_fail: Nothing happens. The number is read by whoever asks the market.
+    code:
+      fn: randr.market.market.Market.par_error
+  - id: batch-skip-stored
+    title: Stored days are not recomputed
+    kind: gate
+    tests: Which days are already stored in every table of the batch, with the current model code.
+    math: \text{todo} = \text{days} \setminus \bigcap_{\text{tables}} \text{stored dates}
+    tolerance: A table written by other model code has no usable dates, so every day is recomputed for it. A rebuild flag recomputes all.
+    on_fail: Nothing raises. If nothing is left to do the run returns zero days.
+    code:
+      fn: randr.market.batch.run_daily
+      from: have = set()
+      to: todo = [d for d
+  - id: batch-no-spot-drop
+    title: An index with no spot is skipped
+    kind: drop
+    tests: Whether the day's snapshot has a spot for each index that has vendor quotes that day.
+    math: u \notin \text{spots}
+    tolerance: Index missing from the snapshot's spots.
+    on_fail: The index gets no SVI fit, vol grid or checks for the day; its rows are absent from the stored tables.
+    code:
+      fn: randr.market.batch.day
+      from: "if u not in snap.spots:"
+      to: continue
+
+plumbing:
+  - ref: randr.market.snapshot.read_inputs
+    why: Reads the cleaned market tables for a window of days; no calculation.
+  - ref: randr.market.snapshot.bond_terms
+    why: Reads the bond terms table into BondTerms records; no calculation.
+  - ref: randr.market.snapshot.par_panel
+    why: Reshapes stored par quotes into a date by tenor table for plots.
+  - ref: randr.market.snapshot.par_quotes
+    why: Reads one day's par quotes of one curve for display; no calculation.

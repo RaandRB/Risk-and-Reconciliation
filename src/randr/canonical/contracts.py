@@ -77,7 +77,7 @@ TYPES: dict[str, ContractType] = {t.code: t for t in [
         "INDEX", "Equity index", "reference",
         "A published equity price index. Not tradable itself; the underlying of listed and OTC derivatives.",
         "INDEX.<code>", "INDEX.SX5E",
-        (_ccy, Term("calendar", "string", "", "Trading calendar code (calendars.py)"),
+        (_ccy, Term("calendar", "string", "", "Trading calendar code (conventions/calendar.py)"),
          Term("publisher", "string", "", "Index administrator"),
          Term("return_type", "string", "", "price (dividends not reinvested)")),
         "Perpetual.", "index_eod", "Observed (no model)",
@@ -146,7 +146,7 @@ TYPES: dict[str, ContractType] = {t.code: t for t in [
          Term("tick_size", "float64", "index points", "Minimum price increment")),
         "Expiry listed 3 months (monthly) or 24 months (quarterly) ahead; strikes added as spot moves, never removed; "
         "settles at intrinsic on expiry, then status 'expired'.",
-        "option_eod", "Black-Scholes off the generator's vol surface (B5)",
+        "option_eod", "Black-Scholes off the generator's vol surface (§B5)",
         ("eurex/series_reference", "cboe/series_list", "nasdaqnordic/instrument_list")),
     # ------------------------------------------------------------------ OTC book trades (registered by the book, B1)
     ContractType(
@@ -160,7 +160,7 @@ TYPES: dict[str, ContractType] = {t.code: t for t in [
          Term("float_index_id", "string", "", "RATEIDX of the floating leg, e.g. RATE.STIBOR.3M"),
          Term("float_freq", "int64", "per year", "Floating payments per year"),
          Term("float_spread", "float64", "decimal", "Spread over the index")),
-        "Booked on trade date, matures on maturity_date.", None, "Multi-curve discounting (B3)", ("book",)),
+        "Booked on trade date, matures on maturity_date.", None, "Multi-curve discounting (§B3)", ("book",)),
     ContractType(
         "BARRIER", "Barrier option", "otc",
         "European option that knocks in (or out) when the underlying closes beyond the barrier.",
@@ -170,21 +170,21 @@ TYPES: dict[str, ContractType] = {t.code: t for t in [
          Term("barrier_type", "string", "", "down-and-in | down-and-out | up-and-in | up-and-out"),
          Term("monitoring", "string", "", "daily_close"), Term("rebate", "float64", "ccy", "Rebate if knocked out"),
          Term("quantity", "float64", "units", "Number of options (ccy per index point)")),
-        "Booked on trade date; knock-in state is path-dependent; expires on expiry.", None, "Local-stochastic vol MC (B5)", ("book",)),
+        "Booked on trade date; knock-in state is path-dependent; expires on expiry.", None, "Local-stochastic vol MC (§B5)", ("book",)),
     ContractType(
         "VARSWAP", "Variance swap", "otc", "Pays realised minus strike variance on daily close log-returns.",
         "VARSWAP.<underlying>.<trade no>", "VARSWAP.SX5E.0001",
         (_ul, _ccy, _trade, Term("start_date", "date", "", "First observation"), Term("expiry", "date", "", "Last observation"),
          Term("vega_notional", "float64", "ccy per vol point", "Vega notional"), Term("strike_vol", "float64", "decimal", "Strike in vol terms"),
          Term("annualisation", "int64", "days", "Observations per year (252)"), Term("cap", "float64", "multiple of strike", "Variance cap")),
-        "Accrues realised variance from start to expiry.", None, "Static replication (B5)", ("book",)),
+        "Accrues realised variance from start to expiry.", None, "Static replication (§B5)", ("book",)),
     ContractType(
         "VOLSWAP", "Volatility swap", "otc", "Pays realised minus strike volatility.",
         "VOLSWAP.<underlying>.<trade no>", "VOLSWAP.SX5E.0001",
         (_ul, _ccy, _trade, Term("start_date", "date", "", "First observation"), Term("expiry", "date", "", "Last observation"),
          Term("vega_notional", "float64", "ccy per vol point", "Vega notional"), Term("strike_vol", "float64", "decimal", "Strike vol"),
          Term("annualisation", "int64", "days", "Observations per year (252)")),
-        "Accrues realised volatility from start to expiry.", None, "Two-factor Bergomi MC (B5)", ("book",)),
+        "Accrues realised volatility from start to expiry.", None, "Two-factor Bergomi MC (§B5)", ("book",)),
     ContractType(
         "BASKET", "Basket option", "otc", "Option on a weighted basket of index performances.",
         "BASKET.<ccy>.<trade no>", "BASKET.SEK.0001",
@@ -194,7 +194,7 @@ TYPES: dict[str, ContractType] = {t.code: t for t in [
          Term("strike", "float64", "decimal", "Strike as a fraction of the initial basket (1.0 = ATM)"),
          Term("cp", "string", "", "C or P"), Term("expiry", "date", "", "Expiry"),
          Term("notional", "float64", "ccy", "Notional"), Term("quanto", "bool", "", "Payout converted at a fixed rate")),
-        "Booked on trade date; expires on expiry.", None, "Multivariate MC (B6)", ("book",)),
+        "Booked on trade date; expires on expiry.", None, "Multivariate MC (§B6)", ("book",)),
     ContractType(
         "CASH", "Cash account", "cash", "Settlement account per currency.", "CASH.<ccy>", "CASH.SEK",
         (_ccy,), "Perpetual.", None, "Nominal", ("book",)),

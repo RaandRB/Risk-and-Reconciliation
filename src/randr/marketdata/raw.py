@@ -32,8 +32,9 @@ def load(root: Path, source: str, dataset: str) -> pd.DataFrame:
     return df
 
 
-def latest(df: pd.DataFrame) -> pd.DataFrame:
-    return (df.sort_values("ingested_at").drop_duplicates(KEY, keep="last")
+def latest(df: pd.DataFrame, first: bool = False) -> pd.DataFrame:
+    """The final print per key (the latest ingested wins), or with first=True the first print (before any correction)."""
+    return (df.sort_values("ingested_at").drop_duplicates(KEY, keep="first" if first else "last")
             .sort_values(["value_date"] + SERIES).reset_index(drop=True))
 
 

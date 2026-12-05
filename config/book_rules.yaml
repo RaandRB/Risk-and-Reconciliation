@@ -1,0 +1,11 @@
+# The rules that set the book's terms (decision B1). scripts/build_book.py turns them, with the inception day's market, into config/book.yaml.
+inception: 2025-12-01
+nav: 100000000                 # SEK; cash balances the book to this on the inception date
+equity_msek: {INDEX.OMXS30: 15, INDEX.SPX: 15}
+sell_half_omxs30: 2026-07-01   # scripted sale
+bonds: {BOND.SGB.20280512: 25000000, BOND.DBR.20320815: 1500000}     # nominal in the bond's currency
+irs: {tenor: 5Y, notional: 50000000, increase: {date: 2026-03-02, notional: 25000000}}   # pay fixed vs STIBOR 3M; the increase is a new trade at par
+oesx_puts: {strike: 2300, expiries: [2026-06-19, 2027-06-18], contracts: 50}
+barrier: {years: 2, strike: 1.0, barrier: 0.75, notional_eur: 2000000}      # down-and-in put, daily close, no rebate
+swaps: {years: 2, vega_eur: 20000}                                         # short variance swap, long volatility swap on SX5E
+basket: {years: 2, notional: 10000000}                                     # composite call SX5E / SPX / OMXS30, equal weights, strike 100%

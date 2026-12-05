@@ -1,0 +1,49 @@
+# Public code that makes no number (it reads, writes or draws), and the scripts that run the pipeline.
+plumbing:
+  - ref: randr.dashboard
+    why: Builds the market data monitor page from the raw feeds; draws, computes nothing the models use.
+  - ref: randr.canonical.docs
+    why: Writes docs/universe.md from the contract registry; documentation, no calculation.
+scripts:
+  - file: build_canonical.py
+    does: "Reads the raw vendor files and writes the contract universe, the cleaned market data and the log of every fix."
+    makes: [raw-feeds, clean-market, universe]
+  - file: build_book.py
+    does: "Builds the book from its rules and the first day market, and registers the OTC trades in the universe."
+    makes: [book]
+  - file: build_params.py
+    does: "Fits the parameters scenarios hold fixed: the basket correlation and the Bergomi shape."
+    makes: [scenario-set]
+  - file: build_derived.py
+    does: "Computes the daily batch (curves, Z-spreads, SVI fits, repaired vol grids and their checks) into data/derived; only days not yet stored."
+    makes: [daily-market, ois-curve, svi-smile, vol-grid]
+  - file: run_risk.py
+    does: "Revalues the book in every scenario of a day and stores the P&L matrix and base values."
+    makes: [pnl-matrix, nav]
+  - file: build_backtest.py
+    does: "Forecasts the book one-day risk on each past day and compares it with the next day realised P&L."
+    makes: [backtest]
+  - file: generate_market_data.py
+    does: "Simulates the latent world once and has each mock vendor publish its feed."
+    makes: [synthetic-world, raw-feeds]
+  - file: build_smile_library.py
+    does: "Extracts the real SPX smile shapes the generator draws from."
+    makes: []
+  - file: build_market_dashboard.py
+    does: "Draws the market data monitor page from the cleaned data."
+    makes: []
+  - file: build_curves_surfaces.py
+    does: "Draws the curves and surfaces page from fitted figures, cached."
+    makes: []
+  - file: build_risk.py
+    does: "Draws the risk page: expected shortfall, where it sits, and whether it can be trusted."
+    makes: []
+  - file: build_writeup.py
+    does: "Draws the one-page explainer of the synthetic market."
+    makes: []
+  - file: export_board_numbers.py
+    does: "Exports cached page numbers and figures for the dashboard board."
+    makes: []
+  - file: build_map.py
+    does: "Builds this page from docs/map/*.yaml, the code and the stored data; writes nothing while a check fails."
+    makes: []

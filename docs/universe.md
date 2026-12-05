@@ -20,12 +20,12 @@ Identifiers are deterministic and readable: the same contract gets the same id f
 | [`RATEIDX`](#rateidx) | Interest rate index | reference | 19 | 0 | 0 | rate_fixings | Observed (no model) |
 | [`BOND`](#bond) | Fixed-coupon government bond | cash_bond | 11 | 3 | 0 | bond_eod | Discounting off the govt curve (+ Z-spread) |
 | [`FUT`](#fut) | Listed index future | listed | 9 | 60 | 0 | future_eod | Forward (S e^{(r-q)T}) |
-| [`OPT`](#opt) | Listed index option | listed | 2,240 | 15,290 | 0 | option_eod | Black-Scholes off the generator's vol surface (B5) |
-| [`IRS`](#irs) | Interest rate swap | otc | 0 | 0 | 0 | marked to model | Multi-curve discounting (B3) |
-| [`BARRIER`](#barrier) | Barrier option | otc | 0 | 0 | 0 | marked to model | Local-stochastic vol MC (B5) |
-| [`VARSWAP`](#varswap) | Variance swap | otc | 0 | 0 | 0 | marked to model | Static replication (B5) |
-| [`VOLSWAP`](#volswap) | Volatility swap | otc | 0 | 0 | 0 | marked to model | Two-factor Bergomi MC (B5) |
-| [`BASKET`](#basket) | Basket option | otc | 0 | 0 | 0 | marked to model | Multivariate MC (B6) |
+| [`OPT`](#opt) | Listed index option | listed | 2,240 | 15,290 | 0 | option_eod | Black-Scholes off the generator's vol surface (§B5) |
+| [`IRS`](#irs) | Interest rate swap | otc | 0 | 0 | 0 | marked to model | Multi-curve discounting (§B3) |
+| [`BARRIER`](#barrier) | Barrier option | otc | 0 | 0 | 0 | marked to model | Local-stochastic vol MC (§B5) |
+| [`VARSWAP`](#varswap) | Variance swap | otc | 0 | 0 | 0 | marked to model | Static replication (§B5) |
+| [`VOLSWAP`](#volswap) | Volatility swap | otc | 0 | 0 | 0 | marked to model | Two-factor Bergomi MC (§B5) |
+| [`BASKET`](#basket) | Basket option | otc | 0 | 0 | 0 | marked to model | Multivariate MC (§B6) |
 | [`CASH`](#cash) | Cash account | cash | 0 | 0 | 0 | marked to model | Nominal |
 
 OTC types have no instruments until the book registers its trades (`universe.register_book`).
@@ -57,7 +57,7 @@ Terms (`terms/INDEX.parquet`, after the versioning columns):
 | Column | Type | Unit | Required | Meaning |
 |---|---|---|---|---|
 | `ccy` | string | ISO 4217 | yes | Currency |
-| `calendar` | string |  | yes | Trading calendar code (calendars.py) |
+| `calendar` | string |  | yes | Trading calendar code (conventions/calendar.py) |
 | `publisher` | string |  | yes | Index administrator |
 | `return_type` | string |  | yes | price (dividends not reinvested) |
 
@@ -149,7 +149,7 @@ Terms (`terms/FUT.parquet`, after the versioning columns):
 
 - Identifier: `OPT.<root>.<expiry YYYYMMDD>.<C|P>.<strike>`, e.g. `OPT.OESX.20261218.P.4500`
 - Lifecycle: Expiry listed 3 months (monthly) or 24 months (quarterly) ahead; strikes added as spot moves, never removed; settles at intrinsic on expiry, then status 'expired'.
-- Daily data: `option_eod`; model: Black-Scholes off the generator's vol surface (B5)
+- Daily data: `option_eod`; model: Black-Scholes off the generator's vol surface (§B5)
 - Created from: `eurex/series_reference`, `cboe/series_list`, `nasdaqnordic/instrument_list`
 
 Terms (`terms/OPT.parquet`, after the versioning columns):
@@ -174,7 +174,7 @@ Terms (`terms/OPT.parquet`, after the versioning columns):
 
 - Identifier: `IRS.<ccy>.<trade no>`, e.g. `IRS.SEK.0001`
 - Lifecycle: Booked on trade date, matures on maturity_date.
-- Daily data: none (marked to model); model: Multi-curve discounting (B3)
+- Daily data: none (marked to model); model: Multi-curve discounting (§B3)
 - Created from: `book`
 
 Terms (`terms/IRS.parquet`, after the versioning columns):
@@ -200,7 +200,7 @@ Terms (`terms/IRS.parquet`, after the versioning columns):
 
 - Identifier: `BARRIER.<underlying>.<trade no>`, e.g. `BARRIER.SX5E.0001`
 - Lifecycle: Booked on trade date; knock-in state is path-dependent; expires on expiry.
-- Daily data: none (marked to model); model: Local-stochastic vol MC (B5)
+- Daily data: none (marked to model); model: Local-stochastic vol MC (§B5)
 - Created from: `book`
 
 Terms (`terms/BARRIER.parquet`, after the versioning columns):
@@ -225,7 +225,7 @@ Terms (`terms/BARRIER.parquet`, after the versioning columns):
 
 - Identifier: `VARSWAP.<underlying>.<trade no>`, e.g. `VARSWAP.SX5E.0001`
 - Lifecycle: Accrues realised variance from start to expiry.
-- Daily data: none (marked to model); model: Static replication (B5)
+- Daily data: none (marked to model); model: Static replication (§B5)
 - Created from: `book`
 
 Terms (`terms/VARSWAP.parquet`, after the versioning columns):
@@ -248,7 +248,7 @@ Terms (`terms/VARSWAP.parquet`, after the versioning columns):
 
 - Identifier: `VOLSWAP.<underlying>.<trade no>`, e.g. `VOLSWAP.SX5E.0001`
 - Lifecycle: Accrues realised volatility from start to expiry.
-- Daily data: none (marked to model); model: Two-factor Bergomi MC (B5)
+- Daily data: none (marked to model); model: Two-factor Bergomi MC (§B5)
 - Created from: `book`
 
 Terms (`terms/VOLSWAP.parquet`, after the versioning columns):
@@ -270,7 +270,7 @@ Terms (`terms/VOLSWAP.parquet`, after the versioning columns):
 
 - Identifier: `BASKET.<ccy>.<trade no>`, e.g. `BASKET.SEK.0001`
 - Lifecycle: Booked on trade date; expires on expiry.
-- Daily data: none (marked to model); model: Multivariate MC (B6)
+- Daily data: none (marked to model); model: Multivariate MC (§B6)
 - Created from: `book`
 
 Terms (`terms/BASKET.parquet`, after the versioning columns):
@@ -414,6 +414,7 @@ Vendor bond prices per 100 nominal. (contract marks; key date, instrument_id; `m
 | `accrued` | float64 | per 100 | yes | Accrued interest |
 | `dirty_price` | float64 | per 100 | yes | clean + accrued |
 | `corrected` | bool |  | yes | True when a vendor correction replaced the first print |
+| `revised` | date |  |  | Date the stored value was last published when a correction replaced the first print; empty if never corrected |
 | `source` | string |  | yes | source/dataset it came from |
 
 ### index_eod
@@ -427,6 +428,7 @@ Official index closes and the index points of dividends going ex that day. (cont
 | `close` | float64 | index points | yes | Official close |
 | `dividend_points` | float64 | index points |  | Index points of dividends ex on this date |
 | `corrected` | bool |  | yes | True when a vendor correction replaced the first print |
+| `revised` | date |  |  | Date the stored value was last published when a correction replaced the first print; empty if never corrected |
 
 ### fx_eod
 
@@ -441,6 +443,7 @@ FX quotes: market snapshot (bid/mid/ask) and the ECB reference rate (mid only). 
 | `mid` | float64 | quote ccy per base | yes | Mid |
 | `ask` | float64 | quote ccy per base |  | Ask |
 | `corrected` | bool |  | yes | True when a vendor correction replaced the first print |
+| `revised` | date |  |  | Date the stored value was last published when a correction replaced the first print; empty if never corrected |
 
 ### rate_fixings
 
@@ -453,6 +456,7 @@ Policy rates, overnight benchmarks and IBOR fixings per rate index. (contract ma
 | `index_id` | string |  | yes | RATEIDX instrument_id |
 | `value` | float64 | decimal | yes | Rate, 0.0175 = 1.75 % |
 | `corrected` | bool |  | yes | True when a vendor correction replaced the first print |
+| `revised` | date |  |  | Date the stored value was last published when a correction replaced the first print; empty if never corrected |
 | `source` | string |  | yes | source/dataset it came from |
 
 ### curve_quotes
@@ -468,6 +472,7 @@ Constant-maturity curve inputs: par swap rates, govt par yields and zero rates. 
 | `quote_type` | string |  | yes | par_swap | par_yield | zero_rate |
 | `value` | float64 | decimal | yes | Rate |
 | `corrected` | bool |  | yes | True when a vendor correction replaced the first print |
+| `revised` | date |  |  | Date the stored value was last published when a correction replaced the first print; empty if never corrected |
 | `source` | string |  | yes | source/dataset it came from |
 
 ### vol_surface
@@ -483,6 +488,7 @@ Vendor implied vols on a constant-maturity grid (does not age: '1M 100 %' is a n
 | `moneyness` | float64 | decimal | yes | Strike / spot, 1.0 = ATM spot |
 | `implied_vol` | float64 | decimal | yes | Implied vol |
 | `corrected` | bool |  | yes | True when a vendor correction replaced the first print |
+| `revised` | date |  |  | Date the stored value was last published when a correction replaced the first print; empty if never corrected |
 
 ### implied_dividends
 
@@ -495,6 +501,7 @@ Vendor implied dividend points per index and calendar year. (observable; key dat
 | `year` | int64 |  | yes | Dividend year |
 | `dividend_points` | float64 | index points | yes | Implied dividends for the year |
 | `corrected` | bool |  | yes | True when a vendor correction replaced the first print |
+| `revised` | date |  |  | Date the stored value was last published when a correction replaced the first print; empty if never corrected |
 
 ## Fix log
 

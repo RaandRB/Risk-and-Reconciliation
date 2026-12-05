@@ -65,13 +65,20 @@ def grid_ok(W, tol=1e-10):
     return bool((GA @ call_n(GKM, W).ravel() - GB <= tol).all())
 
 
+HIGHS = {"primal_feasibility_tolerance": 1e-10, "dual_feasibility_tolerance": 1e-10}     # highs' default 1e-7 leaves a convexity row up to 8e-8 over (coefficients near 25)
+MARGIN = 1e-8        # undiscounted call-price units, forward 1
+
+
 def lp_repair(W):
     """Smallest change that satisfies every grid constraint, measured in vol: L1 of the call-price changes, each divided by its vega
     (a cheap far-wing option would otherwise absorb the whole repair with a huge vol move); back to total variance."""
     c = call_n(GKM, W).ravel()
     n = len(c)
     vega = np.maximum((np.sqrt(GT)[:, None] * norm.pdf(-GKM / np.sqrt(W) + np.sqrt(W) / 2)).ravel(), 1e-6)   # dc/dvol per node
-    res = linprog(np.r_[1 / vega, 1 / vega], A_ub=np.hstack([GA, -GA]), b_ub=GB - GA @ c, bounds=[(0, None)] * (2 * n), method="highs")
+    # the LP is solved with a margin so that the repaired grid passes grid_ok at its own tolerance, not on the solver's edge (highs lands within ~1e-9)
+    res = linprog(np.r_[1 / vega, 1 / vega], A_ub=np.hstack([GA, -GA]), b_ub=GB - GA @ c - MARGIN, bounds=[(0, None)] * (2 * n), method="highs", options=HIGHS)
+    if res.status != 0:
+        res = linprog(np.r_[1 / vega, 1 / vega], A_ub=np.hstack([GA, -GA]), b_ub=GB - GA @ c, bounds=[(0, None)] * (2 * n), method="highs", options=HIGHS)
     c2 = (c + res.x[:n] - res.x[n:]).reshape(W.shape)
     W2 = W.copy()
     for j in range(W.shape[0]):

@@ -1,17 +1,19 @@
-"""Build reports/market_data.html: one static file, data inlined as JSON, rendered client-side.
+"""Build reports/market_data.html: one static file, data inlined as JSON, rendered client-side as inline SVG (no chart library).
 
-Only data/raw is read. Charts hide spike-and-revert prints (they stay in the issue log);
+The page wears the shared RandR look (css/randr.css, docs/style.md). Only data/raw is read. Charts hide spike-and-revert prints (they stay in the issue log);
 SOFR is shown uncleaned because its month- and quarter-end spikes are genuine.
 """
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from plotly.offline import get_plotlyjs
 from scipy.optimize import brentq
+
+from randr.dashboard import style
 
 from .data import META, MarketData, section_of
 
@@ -303,35 +305,215 @@ def quality(M: MarketData):
     return [heat, stack]
 
 
-def build(root: Path, out: Path) -> dict:
-    M = MarketData(root)
+# ------------------------------------------------------------------ the monitor's view: sigma cells, level checks, flags
+WINDOW = 250          # daily moves in the sigma estimate: about one year
+ISSUE_DAYS = 30       # the issue window of the ops panel
+
+
+def sigma_move(s: pd.Series, mode: str, scale: float = 1.0, window: int = WINDOW) -> dict:
+    """Latest daily move of a series in sigma of its own past moves.
+
+    mode "pct": move = percent change (what a desk quotes: "fell 3.32%"); "diff": move = scale * plain difference
+    (scale 100 turns a rate in % into bp).
+    sigma is the root-mean-square of the window moves before the latest one, so today's move does not dampen itself.
+    A series that never moves (a policy rate between meetings) has sigma 0 and z 0.
+    """
+    s = s.dropna()
+    mv = (100 * s.pct_change() if mode == "pct" else scale * s.diff()).dropna()
+    move, past = float(mv.iloc[-1]), mv.iloc[-window - 1:-1].to_numpy()
+    sd = float(np.sqrt(np.mean(past ** 2))) if len(past) else float("nan")
+    z = move / sd if sd > 0 else 0.0
+    prev, last = s.index[-2], s.index[-1]
+    return {"value": float(s.iloc[-1]), "date": f"{last:%Y-%m-%d}", "prev": f"{prev:%Y-%m-%d}",
+            "gap": int(np.busday_count(prev.date(), last.date())), "move": round(move, 4), "sd": round(sd, 4), "z": round(z, 2)}
+
+
+def tint(z: float | None) -> str:
+    """The sigma bucket a cell is tinted by: '' within 1 sigma (or no sigma), d1/d2/d3 for falls of 1-2, 2-3, 3+ sigma, u1/u2/u3 for rises."""
+    if z is None or abs(z) < 1:
+        return ""
+    return ("d" if z < 0 else "u") + str(3 if abs(z) >= 3 else 2 if abs(z) >= 2 else 1)
+
+
+def level_check(s: pd.Series, window: int = WINDOW) -> dict:
+    """A level that should sit near zero (an FX cross gap), against its own past window observations: 5-95% band, range,
+    and the share of past days smaller in size than today. Levels are not daily moves, so they get no sigma."""
+    s = s.dropna()
+    v, past = float(s.iloc[-1]), s.iloc[-window - 1:-1].to_numpy()
+    p5, p95 = np.percentile(past, [5, 95])
+    return {"value": round(v, 2), "date": f"{s.index[-1]:%Y-%m-%d}", "p5": round(float(p5), 2), "p95": round(float(p95), 2),
+            "min": round(float(past.min()), 2), "max": round(float(past.max()), 2),
+            "absPct": int(round(100 * float(np.mean(np.abs(past) < abs(v)))))}
+
+
+def behind(date: str, asof: pd.Timestamp, lag: int) -> int:
+    """Business days a value date trails the as-of day beyond the feed's normal publication lag."""
+    return max(0, int(np.busday_count(pd.Timestamp(date).date(), asof.date())) - lag)
+
+
+def _pts(ch: dict, name: str) -> pd.Series:
+    s = next(x for x in ch["series"] if x["name"] == name)
+    return pd.Series(s["y"], index=pd.to_datetime(s["x"]), dtype=float)
+
+
+_STALE = re.compile(r"implied_vol (\S+) (\S+)% repeats (\S+)")
+
+
+def cells(M: MarketData, charts: dict, bond_rows: list[dict]) -> tuple[list[dict], list[dict], dict]:
+    """The 'What moved' grid: one cell per market with its latest move in sigma, the FX level checks, and the flags.
+
+    Each cell names the chart series its history dialog draws (hist), so the dialog and the cell read the same numbers.
+    Equities use the unrounded closes (the chart is rebased; factor scales it back to index points).
+    """
+    A = M.asof
+    out = []
+
+    def add(desk, key, name, short, mode, unit, cid, sname, lag=0, scale=1.0, s=None, **extra):
+        src = s if s is not None else _pts(charts[cid], sname)
+        c = {"desk": desk, "key": key, "name": name, "short": short, "mode": mode, "unit": unit, **sigma_move(src, mode, scale),
+             "hist": {"id": cid, "s": sname}, "lag": lag, **extra}
+        c["tint"] = tint(c["z"])
+        out.append(c)
+
+    for k, src in INDEX_SRC.items():
+        close = M.clean(M.s(src, "index_close", k)).dropna()
+        add("Equities", "eq" + k, INDEX_NAME[k], "OMXS30" if k == "OMXS30" else INDEX_NAME[k], "pct", "%", "eq-level", k, s=close,
+            factor=float(close.iloc[0]) / 100)
+    for k in INDEX_SRC:
+        add("Vol", f"atm1m{k}", f"{k} 1M at-the-money vol", f"{k} 1M ATM", "diff", "vol pts", f"atmh-{k}", "1M")
+        add("Vol", f"atm1y{k}", f"{k} 1Y at-the-money vol", f"{k} 1Y ATM", "diff", "vol pts", f"atmh-{k}", "1Y")
+        add("Vol", f"skew{k}", f"{k} 3M skew, 90% minus 110%", f"{k} 3M skew", "diff", "vol pts", f"skew-{k}", "90 minus 110")
+    for key, name, short, cid, sname, lag in (
+            ("rb", "Riksbank policy rate", "Riksbank policy", "pol-SEK", "Riksbank policy rate", 0),
+            ("swestr", "SWESTR", "SWESTR", "pol-SEK", "SWESTR", 1),
+            ("ecb", "ECB deposit facility", "ECB deposit", "pol-EUR", "ECB deposit rate", 0),
+            ("estr", "€STR", "€STR", "pol-EUR", "€STR", 1),
+            ("fed", "Fed funds target, upper", "Fed funds upper", "pol-USD", "Target upper", 0),
+            ("sofr", "SOFR", "SOFR", "pol-USD", "SOFR", 1),
+            ("se10", "Sweden 10Y government yield", "Sweden 10Y", "govt10", "Sweden", 0),
+            ("eu10", "Euro AAA 10Y spot yield", "Euro AAA 10Y", "govt10", "Euro AAA", 1),
+            ("us10", "US Treasury 10Y yield", "UST 10Y", "govt10", "United States", 0)):
+        add("Rates", key, name, short, "diff", "bp", cid, sname, lag, scale=100.0)
+    for c in OIS:
+        add("Rates", "slope" + c, f"{c} OIS 2s10s slope", f"{c} 2s10s", "diff", "bp", "slope", c, levelUnit="bp")
+    add("Rates", "bSTI", "STIBOR 3M over OIS", "STIBOR − OIS", "diff", "bp", "basis", "STIBOR 3M", levelUnit="bp")
+    add("Rates", "bEUR", "EURIBOR 6M over OIS", "EURIBOR − OIS", "diff", "bp", "basis", "EURIBOR 6M", levelUnit="bp")
+    for b in bond_rows:
+        if not b["live"]:
+            continue
+        group = "Sweden, SGB" if b["ccy"] == "SEK" else "Germany, DBR"
+        add("Bonds", "b" + re.sub(r"\W", "", b["bond"]), f"{b['bond']}, {b['coupon']:g}% {b['maturity'][:4]}", re.sub(r"^DBR [\d.]+ ", "DBR ", b["bond"]), "diff", "pts",
+            f"bonds-{b['ccy']}", b["bond"], group=group, ytm=b["ytm"], mat=b["maturity"])
+    for p in ("EURSEK", "EURUSD", "USDSEK"):
+        add("FX", "fx" + p, f"{p} spot", p, "pct", "%", f"fx-{p}", p)
+
+    # flags: a value date later than the feed's usual lag, and stale vol prints on the as-of day
+    flags = {}
+    for c in out:
+        n = behind(c["date"], A, c["lag"])
+        if n:
+            d = "a day" if n == 1 else f"{n} days"
+            usual = f"it normally lags {c['lag']} business day" + ("s" if c["lag"] > 1 else "") if c["lag"] else "it is normally same-day"
+            flags[c["key"]] = {"word": f"{n} day{'s' if n > 1 else ''} behind", "note": f"{c['short']} {d} behind",
+                               "detail": f"{c['short']} value date is {pd.Timestamp(c['date']):%-d %b}; {usual}, so it is {d} later than usual."}
+    iss = M.issues
+    today = iss[(iss.date == A) & (iss.dataset == "volfeed/equity_vol_surface") & (iss.kind == "Stale print")]
+    stale_by = {}
+    for _, r in today.iterrows():
+        m = _STALE.search(r.detail)
+        if not m:
+            continue
+        tenor, strike, v = m.group(1), float(m.group(2)), float(m.group(3))
+        k, atm = r.series, strike == 100.0
+        stale_by[k] = stale_by.get(k, 0) + 1
+        same = next((c for c in out if atm and c["key"] == f"atm{tenor.lower()}{k}"), None)
+        detail = (f"The {tenor} {'at-the-money' if atm else f'{strike:g}% strike'} point repeats the previous day's {v:g}, "
+                  "so its move is not real. Other points of the surface updated normally.")
+        if same is not None:      # a stale point the grid shows anyway: flag that cell
+            flags[same["key"]] = {"word": "stale", "note": "", "detail": detail}
+            continue
+        cell = {"desk": "Vol", "key": f"stale{k}{tenor}{strike:g}", "name": f"{k} {tenor} {'at-the-money' if atm else f'{strike:g}% strike'} vol",
+                "short": f"{k} {tenor} {'ATM' if atm else f'{strike:g}%'}", "stale": True, "value": v, "date": f"{A:%Y-%m-%d}",
+                "move": 0.0, "z": None, "tint": "", "unit": "vol pts", "ticker": k}
+        flags[cell["key"]] = {"word": "stale", "note": "", "detail": detail}
+        at = next(i for i, c in enumerate(out) if c["key"] == f"atm1m{k}")
+        out.insert(at, cell)
+    for k, n in stale_by.items():
+        first = next(key for key, f in flags.items() if f["word"] == "stale" and k in key)
+        flags[first]["note"] = f"{'one' if n == 1 else n} stale {k} vol print{'s' if n > 1 else ''}"
+
+    checks = [{"key": "tri", "name": "USDSEK against the EUR cross", "short": "Cross gap", "unit": "pips",
+               **level_check(_pts(charts["fx-tri"], "Residual")), "hist": {"id": "fx-tri", "s": "Residual"}}]
+    for p, key in (("EURSEK", "ecbSEK"), ("EURUSD", "ecbUSD")):
+        checks.append({"key": key, "name": f"{p} snapshot against the ECB fix", "short": f"{p} v ECB", "unit": "bp",
+                       **level_check(_pts(charts["fx-ecb"], p)), "hist": {"id": "fx-ecb", "s": p}})
+    return out, checks, flags
+
+
+def _compact(ch: dict) -> dict:
+    """A chart as the page draws it: time series carry x as day-number steps (the first is days since 1970), which
+    roughly halves the payload; curves keep their tenor labels."""
+    out = {k: ch.get(k) for k in ("id", "title", "sub", "kind", "unit", "group")}
+    ser = []
+    for s in ch["series"]:
+        t = {k: s.get(k) for k in ("name", "slot", "shape", "dash")}
+        if ch["kind"] == "time":
+            d = pd.to_datetime(s["x"]).to_numpy().astype("datetime64[D]").astype(np.int64)
+            t["dx"] = np.diff(d, prepend=0).tolist()
+        else:
+            t["x"] = s["x"]
+            if s.get("text"):
+                t["text"] = s["text"]
+        t["y"] = s["y"]
+        ser.append(t)
+    out["series"] = ser
+    return out
+
+
+def payload(M: MarketData, generated: pd.Timestamp | None = None) -> dict:
+    """Everything the page shows. Charts the page does not draw (heat maps, bar and stacked charts) are left out."""
     secs = {}
     for key, fn in (("rates", rates), ("bonds", bonds), ("equity", equity), ("vol", vol), ("fx", fx)):
-        rows, ch = fn(M)
-        secs[key] = {"snapshot": rows, "charts": ch}
-    secs["quality"] = {"snapshot": [], "charts": quality(M)}
+        secs[key] = fn(M)
+    charts = {c["id"]: c for _, ch in secs.values() for c in ch if c["kind"] in ("time", "curve")}
+    grid, checks, flags = cells(M, charts, secs["bonds"][0])
+    gen = generated if generated is not None else pd.Timestamp.now(tz="Europe/Stockholm")
     inv = M.inventory.copy()
     inv["first"] = inv["first"].dt.strftime("%Y-%m-%d")
     inv["last"] = inv["last"].dt.strftime("%Y-%m-%d")
-    iss = M.issues.assign(date=M.issues.date.dt.strftime("%Y-%m-%d"), section=M.issues.dataset.map(section_of))
+    iss = M.issues[M.issues.date > M.asof - pd.Timedelta(days=ISSUE_DAYS)]
+    iss = iss.assign(date=iss.date.dt.strftime("%Y-%m-%d"), section=iss.dataset.map(section_of))
     arr = [a.__dict__ for a in M.arrivals]
     for a in arr:
         a["publish"] = META[tuple(a["tag"].split("/"))].publish_time
         a["section"] = section_of(a["tag"])
-    payload = {
-        "asof": M.asof.strftime("%Y-%m-%d"),
-        "generated": pd.Timestamp.now(tz="Europe/Stockholm").strftime("%Y-%m-%d %H:%M"),
-        "sections": secs,
-        "inventory": json.loads(inv.to_json(orient="records")),
-        "issues": iss[["date", "dataset", "section", "kind", "series", "detail"]].values.tolist(),
-        "recent": M.recent_issue_counts(30),
+    return {
+        "asof": f"{M.asof:%Y-%m-%d}",
+        "generated": f"{gen:%Y-%m-%d %H:%M}",
+        "age": int(np.busday_count(M.asof.date(), gen.date())),
+        "cells": grid, "checks": checks, "flags": flags,
         "arrivals": arr,
+        "issues30": iss[["date", "dataset", "section", "kind", "series", "detail"]].values.tolist(),
+        "recent": M.recent_issue_counts(ISSUE_DAYS),
+        "inventory": json.loads(inv.to_json(orient="records")),
+        "snap": {k: secs[k][0] for k in ("rates", "equity", "fx", "bonds")},
+        "charts": {k: _compact(c) for k, c in charts.items()},
     }
+
+
+def page(data: dict) -> str:
+    """The HTML: template + shared randr.css + the page's own CSS + app.js, data inlined as JSON."""
     html = (HERE / "template.html").read_text()
-    html = (html.replace("/*__CSS__*/", (HERE / "style.css").read_text())
-                .replace("/*__PLOTLY__*/", get_plotlyjs())
+    blob = json.dumps(data, separators=(",", ":"), allow_nan=False, ensure_ascii=False).replace("</", "<\\/").replace("<!--", "<\\!--")
+    return (html.replace("/*__CSS__*/", style.css("randr") + (HERE / "style.css").read_text())
                 .replace("/*__APP__*/", (HERE / "app.js").read_text())
-                .replace('"__DATA__"', json.dumps(payload, separators=(",", ":"), allow_nan=False).replace("</", "<\\/")))
+                .replace('"__DATA__"', blob))
+
+
+def build(root: Path, out: Path) -> dict:
+    M = MarketData(root)
+    data = payload(M)
+    html = page(data)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html)
-    return {"bytes": len(html), "charts": sum(len(v["charts"]) for v in secs.values()), "issues": len(iss)}
+    return {"bytes": len(html.encode()), "charts": len(data["charts"]), "issues": len(M.issues), "cells": len(data["cells"])}

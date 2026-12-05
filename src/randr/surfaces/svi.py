@@ -90,26 +90,40 @@ def _w_in(fit, j, k):
     return svi_raw(k, *fit["raw"][j])
 
 
+EDGE_FRAC = 0.25     # the outer share of the quoted k-range whose secant slope limits the extrapolation slope
+
+
 def svi_slice(fit, j, k):
-    """Slice j read with controlled extrapolation in k: SVI inside the quoted strikes; outside, straight on in total
-    variance from the last quoted strike with that strike's slope, capped to [-2, 0] on the put side and [0, 2] on the call side (Lee)."""
+    """Slice j read with controlled extrapolation in k: SVI inside the quoted strikes; outside, straight on in total variance from the
+    last quoted strike, with the slope at that strike limited two ways: to Lee's [-2, 0] on the put side and [0, 2] on the call side, and to
+    the secant slope over the outer EDGE_FRAC of the quoted range when that is flatter. The local slope of an SVI that chases one stray
+    last quote can be many times its neighbourhood's (SX5E, 12 Nov 2025: the 2Y wing read 24% against 14.6% the days either side, and
+    the history of that jump made scenario surfaces no pricer could use); the secant does not follow a single quote."""
     k0, k1 = fit["kq"][j]
     k = np.asarray(k, float)
     h = 1e-5
     sl = lambda kx: (_w_in(fit, j, kx + h) - _w_in(fit, j, kx - h)) / (2 * h)
+    d = EDGE_FRAC * (k1 - k0)
+    sec_lo = (_w_in(fit, j, k0 + d) - _w_in(fit, j, k0)) / d
+    sec_hi = (_w_in(fit, j, k1) - _w_in(fit, j, k1 - d)) / d
     w = _w_in(fit, j, np.clip(k, k0, k1))
-    w = np.where(k < k0, w + np.clip(sl(k0), -2, 0) * (k - k0), w)
-    w = np.where(k > k1, w + np.clip(sl(k1), 0, 2) * (k - k1), w)
+    w = np.where(k < k0, w + np.clip(max(sl(k0), sec_lo), -2, 0) * (k - k0), w)
+    w = np.where(k > k1, w + np.clip(min(sl(k1), sec_hi), 0, 2) * (k - k1), w)
     return w
 
 
 def svi_w(fit, k, T):
-    """Total variance at any (k, T). In k: svi_slice. In T, at fixed k: each slice is first lifted to the running maximum of the
-    slices before it (no calendar arbitrage between slices), then linear in total variance between slices, proportional to T
-    before the first slice, and the last forward variance (floored at 0) carried on after the last."""
-    Ts = fit["T"]
+    """Total variance at any (k, T). In k: svi_slice. In T, at fixed k: join_T."""
+    return join_T(fit["T"], lambda j, k: svi_slice(fit, j, k), k, T)
+
+
+def join_T(Ts, slice_w, k, T):
+    """Total variance at (k, T) from slices j = 0.. at expiries Ts, slice_w(j, k) being slice j's total variance. In T, at fixed k:
+    each slice is first lifted to the running maximum of the slices before it (no calendar arbitrage between slices), then linear
+    in total variance between slices (so the T-derivative is piecewise constant and jumps at each expiry), proportional to T before
+    the first slice, and the last forward variance (floored at 0) carried on after the last."""
     k, T = np.broadcast_arrays(np.asarray(k, float), np.asarray(T, float))
-    Wk = np.maximum.accumulate(np.array([svi_slice(fit, j, k) for j in range(len(Ts))]), axis=0)
+    Wk = np.maximum.accumulate(np.array([slice_w(j, k) for j in range(len(Ts))]), axis=0)
     out = np.empty(k.shape)
     lo = T <= Ts[0]
     hi = T >= Ts[-1]

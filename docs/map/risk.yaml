@@ -1,0 +1,606 @@
+# Risk: the book revalued in every scenario and the numbers read from that. OWNER: risk writer.
+outputs:
+  - id: pnl-matrix
+    title: Scenario P&L matrix
+    gist: The book revalued in every scenario of a day, one row per scenario and one column per position, in SEK, as the scenario value minus the base value.
+    inputs: [nav, scenario-set, shocked-snapshot, price-barrier]
+    stored: [data/derived/pnl.parquet, data/derived/base.parquet]
+    steps:
+      - title: One scenario, one full revaluation
+        in: The day's snapshot, one scenario of the set, and the book with its path state (knocked or not, realised variance, cash).
+        out: The SEK value of every position in the shocked market.
+        text: |
+          A scenario is a set of moves of the market's inputs. The snapshot is shocked by those moves ([[o:shocked-snapshot]]), the market objects are rebuilt from it (curves, surfaces), and every position is priced again by the same pricers as the day's NAV ([[o:nav]]). Nothing is approximated: a position that is non-linear is repriced, not expanded.
+          The shock is instantaneous. The path state of the as-of day is held fixed, so a barrier that has not knocked in stays unknocked at the start of every scenario.
+        code:
+          - fn: randr.risk.reval._price
+          - fn: randr.risk.reval._one
+        uses: [randr.pricing.book.value, randr.market.market.build_market]
+      - title: The same random numbers in every scenario
+        in: One pricing context (paths, seed, grid bins) shared by the base and all scenarios.
+        out: The base value of each position, priced on the same random paths as every scenario.
+        text: |
+          The barrier is priced by Monte Carlo. If each scenario drew new paths, its P&L would be the difference of two noisy prices and the noise would swamp the move. Every scenario and the base use the same context and seed, so the Monte Carlo draws are the same normals everywhere and the noise largely cancels in the difference (common random numbers).
+        code:
+          - fn: randr.risk.reval.pnl_matrix
+            from: ctx = ctx or PricingContext()
+            to: base = _price(book, snap, st, ctx, pricer)
+            note: The base is priced once, with the same context object the scenarios will use.
+        uses: [randr.pricing.ctx.PricingContext]
+      - title: Subtract the base, in parallel
+        in: The base values and every scenario's values.
+        out: The matrix $\Pi$ of scenario P&L, scenarios in rows and positions in columns.
+        text: |
+          The scenarios are independent, so they are spread over worker processes. The set and the book are inherited by the workers, not copied into each. Results come back in any order and are put in their scenario's row.
+          The P&L of a position in a scenario is its value there minus its base value, so a loss is negative.
+        math: |
+          \Pi_{ij} = V_j\big(\text{scenario } i\big) - V_j(\text{base})
+        code:
+          - fn: randr.risk.reval.pnl_matrix
+            from: n = len(scen)
+            to: return pd.DataFrame
+        uses: [randr.scenarios.shock.Scenarios]
+      - title: How noisy is the barrier's P&L
+        in: A handful of scenarios and two independent seeds.
+        out: Per scenario, the barrier's P&L at each seed and the share of paths whose knock-in flag differs from the base's.
+        text: |
+          The barrier is the one position whose P&L is only as good as its Monte Carlo. Pricing it twice with different seeds gives two P&Ls per scenario; their spread, divided by $\sqrt2$, is the standard error of that scenario's number. The flip rate says how often a path changes from knocked to not knocked or back, which is where a barrier's noise comes from.
+        math: |
+          \mathrm{se}_i = \frac{|\Pi^{a}_{i} - \Pi^{b}_{i}|}{\sqrt2}
+        code:
+          - fn: randr.risk.reval.barrier_noise
+            from: seeds = (ctx.seed, ctx.seed + 1000)
+            to: return pd.DataFrame
+          - fn: randr.risk.reval._barrier_prices
+            from: for s in seeds
+        checks: [pnl-matrix-barrier-noise]
+      - title: Stored for every day and horizon
+        in: The matrix, the base values, the scenario weights and stress flags, the day and the horizon.
+        out: Two tables, pnl and base, that hold every day run so far.
+        text: |
+          The matrix is written with its weights and stress flags, so risk measures can be read later without revaluing. Running a day again replaces that day's rows for that horizon and leaves the others.
+        code:
+          - fn: randr.risk.reval.write
+            from: d = pd.Timestamp(as_of).normalize()
+          - fn: randr.risk.reval.read
+        uses: [randr.risk.reval.TABLES]
+        checks: [pnl-matrix-rewrite-day]
+    derivation:
+      from:
+        - id: scenario-set
+          gives: "Joint factor-move scenarios $\\{(m_i, w_i)\\}_{i=1}^N$ scaled to current volatility."
+        - id: shocked-snapshot
+          gives: "Shocked market snapshot $S_i$ and rebuilt curves and volatility surfaces for each scenario $m_i$."
+        - id: nav
+          gives: "Contract-type pricers and SEK position valuation $V_j(S)$ for each position $j$ in the book."
+        - id: price-barrier
+          gives: "Monte Carlo barrier pricer $V_{\\text{barrier}}(S_i; Z)$ evaluated on common random numbers $Z$."
+      steps:
+        - phase: "I. Generate scenario moves"
+          why: "Full revaluation starts from a joint distribution of market factor moves $\\{m_i\\}$ with scenario weights $\\{w_i\\}$ calibrated to today's volatility."
+          output: scenario-set
+          include: [1, 2, 3, 4, 5]
+        - phase: "II. Shock the market for each scenario"
+          why: "Each move vector $m_i$ is applied to the base snapshot, preserving FX cross-rates and refitting curves and volatility grids so every market object is arbitrage-consistent."
+          output: shocked-snapshot
+          include: [1, 2, 3, 4, 5]
+        - phase: "III. Revalue the book with common random numbers"
+          why: "Fixing one Monte Carlo context across the base and all shocked markets cancels simulation noise in the difference $\\Pi_{ij} = V_j(S_i) - V_j(S_0)$."
+          output: pnl-matrix
+          include: [1, 2, 3]
+
+  - id: var-es
+    title: Value at risk and expected shortfall
+    gist: The headline loss measure, ES at 97.5%, with VaR at 99% beside it, read from the weighted scenario P&L of the whole book.
+    inputs: [pnl-matrix, scenario-set]
+    steps:
+      - title: The weighted tail
+        in: A P&L vector (losses negative) and scenario weights that sum to one, and a tail level $a$.
+        out: The weight each scenario has in the worst-$a$ tail; the weights sum to $a$.
+        text: |
+          Scenarios are sorted from the worst loss up and their weights are added until the tail holds weight $a$. The scenario that straddles the edge counts only for the part that fits, so the tail weight is exactly $a$ and not a little more.
+        math: |
+          k_i = \min\!\Big(w_i,\ \max\big(a - \textstyle\sum_{\pi_j < \pi_i} w_j,\ 0\big)\Big)
+        code:
+          - fn: randr.risk.measures.tail_weights
+        checks: [var-es-tail-weight]
+      - title: VaR and ES at one level
+        in: The P&L, the weights and a level $a$.
+        out: VaR and ES as positive losses.
+        text: |
+          VaR is the P&L at the $a$-quantile of the weighted distribution. ES is the weighted mean of the worst-$a$ tail, so it looks at how bad the tail is and not only where it starts. Because the tail weights are fixed by the ordering, ES is linear in the P&L, which is what lets contributions add up ([[o:contributions]]).
+        math: |
+          \mathrm{VaR}_a = -\pi_{(m)}, \quad m = \min\{ j : \textstyle\sum_{l \le j} w_{(l)} \ge a \}
+
+          \mathrm{ES}_a = -\frac{1}{a}\sum_i k_i\,\pi_i
+        code:
+          - fn: randr.risk.measures.var_es
+      - title: The headline set
+        in: The total P&L and weights.
+        out: ES97.5, VaR99, ES99 and the ratio ES97.5 / ES99.
+        text: |
+          The headline is ES at {{randr.risk.measures.ES_LEVEL}} tail weight (97.5%). VaR at {{randr.risk.measures.VAR_LEVEL}} (99%) stands beside it because the backtest tests VaR ([[o:backtest]]). The ratio of the two ES values is watched: for a long-tailed book it is above one, and on a short-tailed book it can sit below one.
+        math: |
+          \rho = \frac{\mathrm{ES}_{2.5\%}}{\mathrm{ES}_{1\%}}
+        code:
+          - fn: randr.risk.measures.headline
+            expect: ["ES_LEVEL"]
+      - title: How steady is each measure
+        in: The P&L and weights, a number of draws.
+        out: The relative standard error of VaR99, ES97.5 and ES99 under resampling, and the day-to-day jitter of a series.
+        text: |
+          Scenarios are drawn again with replacement in proportion to their weights, the measures recomputed, and the spread over the mean reported. A measure that averages more scenarios (ES97.5) should show the smaller number. Jitter is the mean absolute relative change from one day to the next, so a measure that jumps about for no reason shows up.
+        math: |
+          \mathrm{relse} = \frac{\mathrm{std}_b(M_b)}{\mathrm{mean}_b(M_b)}, \qquad J = \frac{1}{T-1}\sum_t \left|\frac{M_{t+1}}{M_t} - 1\right|
+        code:
+          - fn: randr.risk.measures.bootstrap_rel_se
+            from: rng = np.random.default_rng(seed)
+            to: return dict
+          - fn: randr.risk.measures.jitter
+        checks: [var-es-bootstrap-steadiness]
+    derivation:
+      from:
+        - id: pnl-matrix
+          gives: "Scenario-by-position P&L matrix $\\Pi_{ij}$ in SEK, summed across positions to total book P&L $\\pi_i = \\sum_j \\Pi_{ij}$."
+        - id: scenario-set
+          gives: "Non-negative scenario weights $w_i$ summing to $1$."
+      steps:
+        - phase: "I. Aggregate scenario P&L across the book"
+          why: "Portfolio tail risk depends on the total book P&L $\\pi_i = \\sum_j \\Pi_{ij}$ in each scenario, evaluated under common random numbers."
+          output: pnl-matrix
+          include: [1, 2, 3]
+        - phase: "II. Extract tail weights and compute VaR and ES"
+          why: "Sorting scenarios from worst loss upward and accumulating weights $w_i$ up to level $a$ defines the exact tail weights $k_i$, yielding $\\mathrm{VaR}_a$ and $\\mathrm{ES}_a$."
+          output: var-es
+          include: [1, 2, 3]
+
+  - id: contributions
+    title: Contributions to expected shortfall
+    gist: How much of the book's ES each position, contract type and currency carries; the parts add up to the whole.
+    inputs: [pnl-matrix, var-es]
+    steps:
+      - title: Euler contribution of each position
+        in: The scenario by position P&L matrix, the weights and the ES level.
+        out: One number per position, positive for a loss, that sums to the ES of the total.
+        text: |
+          ES is a weighted mean of the total P&L over the tail, and the total is the sum of the positions, so ES is linear in the positions' P&L. A position's contribution is its own weighted mean P&L over the same tail scenarios. No allocation rule is needed: the parts add up to the whole exactly.
+        math: |
+          C_j = -\frac{1}{a}\sum_i k_i\,\Pi_{ij}, \qquad \sum_j C_j = \mathrm{ES}_a\Big(\sum_j \Pi_{\cdot j}\Big)
+        code:
+          - fn: randr.risk.contrib.euler
+        uses: [randr.risk.measures.tail_weights, randr.risk.measures.ES_LEVEL]
+        checks: [contributions-sum-to-es]
+      - title: By type and by currency
+        in: The contribution of each position and the book's position labels.
+        out: A frame of contributions with type and currency, and sums by either label.
+        text: |
+          A group's contribution is the sum of its positions' contributions, so groups also add up to the ES.
+        code:
+          - fn: randr.risk.contrib.grouped
+          - fn: randr.risk.contrib.by
+    derivation:
+      from:
+        - id: pnl-matrix
+          gives: "Scenario-by-position P&L matrix $\\Pi_{ij}$ in SEK and scenario weights $w_i$."
+        - id: var-es
+          gives: "Tail weights $k_i$ at the headline level $a = 2.5\\%$ such that $\\mathrm{ES}_a = -\\frac{1}{a}\\sum_i k_i \\pi_i$."
+      steps:
+        - phase: "I. Determine the book's tail weights"
+          why: "Because $\\mathrm{ES}_a$ is linear in the scenario P&L once the tail ordering is fixed, the tail weights $k_i$ from the total book P&L determine every position's share."
+          output: var-es
+          include: [1, 2]
+        - phase: "II. Allocate ES by position and group"
+          why: "Applying the same tail weights $k_i$ to each column $\\Pi_{\\cdot j}$ yields Euler contributions $C_j = -\\frac{1}{a}\\sum_i k_i \\Pi_{ij}$ that sum exactly to $\\mathrm{ES}_a$."
+          output: contributions
+          include: [1, 2]
+
+  - id: sensitivities
+    title: Sensitivities
+    gist: Delta and gamma of every position to every scenario factor, key-rate and parallel DV01s, correlation sensitivity, and vega by node and by bucket.
+    inputs: [nav, shocked-snapshot, vol-scenarios, scenario-set]
+    stored: [data/derived/sens.parquet]
+    steps:
+      - title: Which positions a bump can move
+        in: A factor name such as a spot, a Z-spread or a par quote.
+        out: The positions that need revaluing for that bump.
+        text: |
+          Only the positions on an index move when that index's spot, dividends or vol change, and only a bond moves when its Z-spread changes. The rest of the book cannot change, so it is not repriced. Curve and FX factors reach the whole book.
+        code:
+          - fn: randr.risk.sensitivities.affected
+          - fn: randr.risk.sensitivities.underlyings
+        checks: [sensitivities-affected-only]
+      - title: Bump, rebuild, revalue
+        in: The snapshot, a bump of one factor (or several together) and its size.
+        out: The book's value with the factor bumped up and down.
+        text: |
+          A bump goes down the same road as a scenario: shock the snapshot, rebuild the market, price. Both sides use the same pricing context, so the Monte Carlo draws are common and the difference is smooth. A vol node is bumped by half a vol point each way on the grid itself, with the vol of vol held fixed.
+          The size of a bump is set per factor kind: a par quote or Z-spread by {{randr.risk.sensitivities.SIZE}} basis points in the table's own units, a spot, FX or dividend point by a relative log move. A bump of one par quote of 1 bp is not linear on a monotone convex curve, because of its limiter kinks, so DV01s are taken at 0.01 bp.
+        code:
+          - fn: randr.risk.sensitivities._bump
+          - fn: randr.risk.sensitivities._run
+            from: v0 = _sek
+            to: return v0, out
+        uses: [randr.risk.sensitivities.VEGA_H, randr.scenarios.shock.shock]
+      - title: Central delta and diagonal gamma
+        in: The values at $+h$, $-h$ and at the base.
+        out: Delta and gamma of each position to each factor, in the factor's own unit.
+        text: |
+          The central difference removes the first-order error of a one-sided bump, and the second difference gives the diagonal gamma. These are the numbers the Taylor P&L multiplies the scenario moves by ([[o:taylor-addon]]). The parallel DV01 of a curve is a group bump that moves all its par quotes together; the key rates are the deltas of single quotes.
+        math: |
+          \Delta = \frac{V(+h) - V(-h)}{2h}, \qquad \Gamma = \frac{V(+h) - 2V(0) + V(-h)}{h^{2}}
+        code:
+          - fn: randr.risk.sensitivities.factor_sens
+            from: sz = {**SIZE
+            to: return pd.DataFrame
+          - fn: randr.risk.sensitivities.curve_groups
+        checks: [sensitivities-keyrates-sum-to-parallel]
+      - title: Correlation sensitivity
+        in: The baskets of the book and a bump $h$ of every off-diagonal correlation.
+        out: SEK per unit of correlation for each basket; zero for everything else.
+        text: |
+          A basket's price depends on the correlations of its constituents. All off-diagonal correlations are bumped together, up and down, by the same amount, on common random numbers; only baskets are revalued.
+        math: |
+          \frac{\partial V}{\partial \rho} \approx \frac{V(\rho + h) - V(\rho - h)}{2h}
+        code:
+          - fn: randr.risk.sensitivities.corr_sens
+            from: pos = tuple
+            to: return
+      - title: Vega by grid node and by bucket
+        in: Each node of an index's 5 by 25 vol grid.
+        out: SEK per vol point of every position to every node, and the totals by tenor and moneyness band.
+        text: |
+          One node of the grid is moved by half a vol point each way, in total variance, and the book revalued. The result is SEK per vol point. Nodes are then summed into tenor by moneyness-band buckets so a trader can read where the vega sits; the unsummed node vegas feed the residual add-on ([[o:taylor-addon]]).
+        math: |
+          \mathrm{vega}_{n} = \frac{V(\sigma_n + h) - V(\sigma_n - h)}{2h}\times 0.01
+        code:
+          - fn: randr.risk.sensitivities.node_vega
+            from: tasks, keys = [], []
+            to: return pd.DataFrame
+          - fn: randr.risk.sensitivities.buckets
+        uses: [randr.risk.sensitivities.BANDS]
+    derivation:
+      from:
+        - id: nav
+          gives: "Contract-type pricers and SEK position valuation $V_j(S)$ for each position $j$."
+        - id: shocked-snapshot
+          gives: "Market shock and rebuild pipeline $S \\mapsto S(h)$ that refits curves and surfaces under a factor bump."
+      steps:
+        - phase: "I. Shock and rebuild the market for each bump"
+          why: "Each factor bump $h$ modifies the base snapshot and rebuilds curves and surfaces consistently before revaluing affected positions."
+          output: shocked-snapshot
+          include: [1, 2, 4]
+        - phase: "II. Revalue affected positions with central differences"
+          why: "Filtering to positions exposed to the bumped factor and revaluing at $+h$, $0$, and $-h$ under common random numbers yields central delta $\\Delta$, diagonal gamma $\\Gamma$, correlation sensitivity, and node vegas."
+          output: sensitivities
+          include: [1, 2, 3, 4, 5]
+
+  - id: taylor-addon
+    title: Delta-gamma VaR and the residual add-on
+    gist: An approximation of the scenario P&L from sensitivities and the scenario moves, and the add-on for the vol moves the PCA does not carry.
+    inputs: [sensitivities, vol-scenarios, var-es, scenario-set]
+    steps:
+      - title: The Taylor P&L of a scenario
+        in: Delta and gamma by factor and position, and the scenario moves of each factor.
+        out: An approximate P&L for each scenario and position.
+        text: |
+          Without revaluing, a scenario's P&L is approximated by the second-order expansion in each factor separately, with the vol PCA scores carrying the vega. It ignores cross-gammas, so it is a side column next to the full revaluation, never a substitute for it. It runs on the same weights, so the tail and Euler code are shared.
+        math: |
+          \Pi_{ij} \approx \sum_f \Delta_{fj}\,m_{if} + \tfrac12\,\Gamma_{fj}\,m_{if}^{2}
+        code:
+          - fn: randr.risk.taylor.taylor_pnl
+        checks: [taylor-addon-nan-moves, taylor-addon-unknown-factor]
+      - title: SEK per unit of log variance, node by node
+        in: The vega of each node in SEK per vol point and the node's vol $\sigma$.
+        out: "A 125-vector $g$ for each index, in SEK per unit of $\\ln w$."
+        text: |
+          The PCA models the grid's total variance $w$. A change in $\ln w$ is a change in vol of $2\,d\sigma/\sigma$, so a vega per vol point is turned into a sensitivity to $\ln w$ by the node's own vol. Positions are summed.
+        math: |
+          g_n = \frac{\mathrm{vega}_n}{0.01}\cdot\frac{\sigma_n}{2}, \qquad \sigma_n = \sqrt{w_n / T}
+        code:
+          - fn: randr.risk.addon.node_g
+        uses: [randr.surfaces.grid.GT]
+      - title: The P&L of what the PCA leaves out
+        in: The residual daily changes of $\ln w$ not carried by the components, and the scenario blocks.
+        out: The P&L of the residual in each scenario block.
+        text: |
+          Each scenario block runs over several days. Its residual is the sum of the daily residual changes in it, each day once, and its P&L is $g$ times that residual. A day on which an index has no grid adds nothing.
+        math: |
+          \pi^{\mathrm{res}}_i = \sum_{u} g_u^{\top} \sum_{d \in \text{block } i} r_{u,d}
+        code:
+          - fn: randr.risk.addon.residual_pnl
+            from: for u, gu in g.items()
+            to: return out
+        checks: [taylor-addon-no-grid-day]
+      - title: The add-on
+        in: The residual P&L of each block and the scenario weights.
+        out: One number, the ES97.5 of the residual P&L, added to the headline ES.
+        text: |
+          The add-on is the ES at {{randr.risk.measures.ES_LEVEL}} tail weight of the residual P&L, on the unfiltered scenario weights. It is added to the headline ES and not netted against it, because the residual is a risk the headline does not see.
+        code:
+          - fn: randr.risk.addon.addon
+        uses: [randr.risk.measures.var_es]
+    derivation:
+      from:
+        - id: sensitivities
+          gives: "Factor deltas $\\Delta_{fj}$, diagonal gammas $\\Gamma_{fj}$, and grid-node vegas $\\mathrm{vega}_n$ in SEK per vol point."
+        - id: scenario-set
+          gives: "Scenario factor moves $m_{if}$ and scenario weights $w_i$."
+        - id: vol-scenarios
+          gives: "Daily residual log-variance changes $r_{u,d}$ not spanned by the kept principal components."
+        - id: var-es
+          gives: "Expected shortfall operator $\\mathrm{ES}_a(\\cdot)$ applied to the Taylor and residual P&L distributions."
+      steps:
+        - phase: "I. Compute factor sensitivities and node vegas"
+          why: "Second-order Taylor expansion requires first and second derivatives $(\\Delta_{fj}, \\Gamma_{fj})$ for scenario factors and node-level vegas for the residual add-on."
+          output: sensitivities
+          include: [1, 2, 3, 5]
+        - phase: "II. Extract unspanned log-variance residuals"
+          why: "Projecting daily log-variance changes onto the leading principal components leaves the residual matrix $r_{u,d}$ outside the scenario set."
+          output: vol-scenarios
+          include: [1, 2, 3]
+        - phase: "III. Evaluate Taylor P&L and the residual ES add-on"
+          why: "Combining sensitivities with scenario moves $m_{if}$ gives the delta-gamma P&L, while mapping node vegas to $\\ln w$ sensitivity $g_n$ and taking $\\mathrm{ES}_{2.5\\%}$ of the block-summed residual P&L produces the non-netted add-on."
+          output: taylor-addon
+          include: [1, 2, 3, 4]
+
+  - id: backtest
+    title: Backtest
+    gist: Each past day's forecast, VaR and ES from the scenarios, against the P&L that actually followed, with the tests that say whether the forecast was right.
+    inputs: [pnl-matrix, var-es, nav, scenario-set]
+    stored: [data/derived/backtest_factor.parquet, data/derived/backtest_smoke.parquet]
+    steps:
+      - title: A day's forecast and its expected rate
+        in: The total scenario P&L of a day, the weights and the stress flags.
+        out: VaR, ES and an expected exception rate at each level.
+        text: |
+          The forecast is the weighted scenario P&L of the book held on the day. An exception is a realised next-day P&L below minus the VaR. Part of the weight sits on turbulent days (the stress blend), so the forecast is wider than the calm days' own distribution and the exceptions come less often than the nominal level. The expected rate is the calm weight of scenarios at or below minus VaR over the calm weight, and every test reads against that, not against 1% or 2.5%.
+        math: |
+          p = \frac{\sum_{i \notin S,\ \pi_i \le -\mathrm{VaR}} w_i}{\sum_{i \notin S} w_i}
+        code:
+          - fn: randr.risk.backtest.expected_rate
+          - fn: randr.risk.backtest.day_forecast
+        uses: [randr.risk.backtest.LEVELS, randr.risk.backtest.SMOKE_LEVELS, randr.risk.measures.var_es]
+      - title: The realised P&L
+        in: The day's and the next day's NAV, and the payments in between.
+        out: The realised P&L of the held book.
+        text: |
+          Realised P&L is the next day's NAV minus the day's plus the payments made in between. The valuation drops a payment once its date is reached, and the book's state does not put it into cash, so without the payments the NAV would fall by every coupon. Bonds pay the flows that are gone by the next day; swaps pay the floating rate fixed at the start of each period against the fixed rate.
+          The book is held as it was at inception, so days before the first trade are forecast with the book that trade made. The barrier is priced by the model ('full') and by the closed form ('proxy'), and both forecasts are kept.
+        code:
+          - fn: randr.risk.backtest.period_cash
+          - fn: randr.risk.backtest.held_book
+        uses: [randr.book.state.period_flows, randr.risk.backtest.value_both, randr.risk.backtest.value_proxy, randr.risk.backtest.BS]
+      - title: One day, and the days to run
+        in: A day, the next day and the stored vol checks.
+        out: A row with the forecasts and the realised P&L; the list of days that qualify.
+        text: |
+          Each day is revalued in every scenario ([[o:pnl-matrix]]) on its own snapshot, then the forecast is read from the matrix and the realised P&L from the next day's valuation. A cheap smoke run prices a seeded subset of {{randr.risk.backtest.MIN_LOOK}}-day history days with fewer scenarios drawn by weight, each weighted equally; its tail rests on far fewer scenarios, so it uses wider levels.
+        code:
+          - fn: randr.risk.backtest.run_day
+            from: snap = load_snapshot(t)
+            to: return row
+          - fn: randr.risk.backtest.plan
+          - fn: randr.risk.backtest.Subset
+        checks: [backtest-min-look-days]
+      - title: Kupiec, the number of exceptions
+        in: $x$ exceptions in $n$ days and the expected rate $p$.
+        out: A likelihood ratio and its p-value.
+        text: |
+          If the forecast is right, the number of exceptions is binomial with rate $p$. The test compares the likelihood at $p$ with the likelihood at the observed rate $x/n$. Under the null the statistic is chi-square with one degree of freedom, so a small p-value says the exceptions are too many or too few.
+        math: |
+          \ell(p) = x\ln p + (n-x)\ln(1-p), \qquad LR_{uc} = -2\big[\ell(p) - \ell(x/n)\big]
+        code:
+          - fn: randr.risk.backtest.kupiec
+          - fn: randr.risk.backtest._ll
+        checks: [backtest-kupiec-impossible]
+      - title: Christoffersen, clustering of exceptions
+        in: The 0/1 sequence of exceptions.
+        out: The independence statistic and the joint conditional-coverage statistic.
+        text: |
+          A right forecast also has its exceptions spread out. Counting the transitions between no-exception and exception days gives the chance of an exception after a calm day and after an exception day; if they differ, the exceptions cluster. A sequence under two days has no transition to count, so the statistic and its p-value are NaN. Adding Kupiec's statistic at the expected rate gives the joint test, with two degrees of freedom.
+        math: |
+          \pi_{01} = \frac{n_{01}}{n_{00}+n_{01}},\ \pi_{11} = \frac{n_{11}}{n_{10}+n_{11}}
+
+          LR_{ind} = -2\big[\ell(\pi) - \ell(\pi_{01}, \pi_{11})\big], \qquad LR_{cc} = LR_{uc} + LR_{ind}
+        code:
+          - fn: randr.risk.backtest.christoffersen
+          - fn: randr.risk.backtest.christoffersen_cc
+        checks: [backtest-christoffersen-sequence]
+      - title: Acerbi and Szekely, the size of the tail
+        in: The realised P&L, the VaR and ES forecasts and the level.
+        out: One statistic that is zero when the tail is right.
+        text: |
+          Kupiec counts exceptions but not how big they were. On each exception day the realised loss is compared with that day's forecast ES. The statistic is zero if tail size and shape are right and negative if the realised exception losses exceed the forecast. It is read at the ES level, with the mean expected rate in place of the nominal level, because the stress blend lowers the rate the model predicts.
+        math: |
+          Z_2 = \sum_t \frac{X_t\,I_t}{N\,a\,\mathrm{ES}_t} + 1, \qquad I_t = [X_t \le -\mathrm{VaR}_t]
+        code:
+          - fn: randr.risk.backtest.acerbi_szekely
+          - fn: randr.risk.backtest.summary
+            from: d = df.dropna
+            to: return out
+        checks: [backtest-acerbi-szekely-read]
+      - title: Each factor's tails
+        in: The scenario moves of each factor, and the move that followed.
+        out: Per factor, exceptions below the low and above the high quantile against the expected counts.
+        text: |
+          The same question is asked of every factor on its own, with no pricing: did the next day's move fall outside the weighted 1% and 99% quantiles of the scenario moves as often as it should? The expected rate counts calm scenarios strictly beyond each quantile, so a realised move that ties a quantile is not an exception. This shows where a thin tail sits.
+        math: |
+          p_{lo} = \frac{\sum_{i \notin S,\ m_i < q_{lo}} w_i}{\sum_{i \notin S} w_i}
+        code:
+          - fn: randr.risk.backtest.factor_exceptions
+          - fn: randr.risk.backtest.factor_table
+        uses: [randr.risk.backtest.weighted_quantile, randr.risk.backtest.factor_rows, randr.risk.backtest.live_factors]
+        checks: [backtest-factor-left-out]
+    derivation:
+      from:
+        - id: pnl-matrix
+          gives: "Daily scenario P&L vector $\\pi_{t,i} = \\sum_j \\Pi_{t,ij}$ for each historical forecast date $t$."
+        - id: var-es
+          gives: "Daily $\\mathrm{VaR}_{t,a}$ and $\\mathrm{ES}_{t,a}$ forecasts from the weighted scenario P&L."
+        - id: nav
+          gives: "Daily book valuations $\\mathrm{NAV}_t$ used to form realised next-day P&L $X_t$."
+        - id: scenario-set
+          gives: "Scenario weights $w_i$ and stress flags $S$ used to compute the calm-day expected exception rate $p$."
+      steps:
+        - phase: "I. Form daily VaR/ES forecasts and expected exception rates"
+          why: "Each eligible historical day $t$ is revalued across scenarios to obtain $\\mathrm{VaR}_{t,a}$, $\\mathrm{ES}_{t,a}$, and the calm-weight expected exception rate $p$."
+          output: var-es
+          include: [1, 2, 3]
+        - phase: "II. Pair forecasts with realised P&L and run tail tests"
+          why: "Comparing realised next-day P&L $X_t = \\mathrm{NAV}_{t+1} - \\mathrm{NAV}_t + \\text{cashflows}$ against $-\\mathrm{VaR}_{t,a}$ and $\\mathrm{ES}_{t,a}$ feeds Kupiec, Christoffersen, Acerbi-Szekely, and per-factor tail diagnostics."
+          output: backtest
+          include: [1, 2, 3, 4, 5, 6, 7]
+
+checks:
+  - id: pnl-matrix-barrier-noise
+    title: Barrier P&L noise at two seeds
+    kind: diagnostic
+    tests: How far the barrier's scenario P&L moves when the Monte Carlo seed changes, and how many paths flip their knock-in flag against the base.
+    math: \mathrm{se}_i = |\Pi^a_i - \Pi^b_i| / \sqrt2, \qquad \text{flip} = \overline{\mathbb 1[ko^a_i \ne ko^0]}
+    tolerance: No threshold in the code; the two seeds are the context's seed and the seed plus 1000, and the numbers are reported as they are.
+    on_fail: Nothing stops; the standard error and the flip rate are stored with the scenarios for the reader.
+    code:
+      fn: randr.risk.reval.barrier_noise
+      from: rows = []
+      to: return pd.DataFrame
+  - id: pnl-matrix-rewrite-day
+    title: A day run again replaces its rows
+    kind: repair
+    tests: That a stored day and horizon do not appear twice after a rerun.
+    math: \text{keep rows with } \neg(\mathrm{date}=d \wedge \mathrm{horizon}=h) \text{, then append the new rows}
+    tolerance: Exact match on the normalised date and the horizon.
+    on_fail: The old rows of that day and horizon are dropped and the new ones written; other days stay.
+    code:
+      fn: randr.risk.reval.write
+      from: for name, new in
+      to: derived.write(name
+  - id: var-es-tail-weight
+    title: The tail holds exactly the weight a
+    kind: diagnostic
+    tests: That the weights of the worst scenarios sum to the level, with the straddling scenario cut to the part that fits.
+    math: \sum_i k_i = a
+    tolerance: Floating point; the truth test holds it to 1e-12 (0.01 and 0.015 of a scenario of 0.02 at the 2.5% level).
+    on_fail: A test fails; the function never raises at run time.
+    code:
+      fn: randr.risk.measures.tail_weights
+      from: take = np.minimum
+      to: return out
+  - id: var-es-bootstrap-steadiness
+    title: Resampling steadiness of each measure
+    kind: diagnostic
+    tests: How much VaR99, ES97.5 and ES99 move when the scenarios are redrawn by weight.
+    math: \mathrm{std}/\mathrm{mean} \text{ over the draws}
+    tolerance: Reported, not thresholded; 400 draws unless a caller says otherwise.
+    on_fail: Nothing stops; a measure with a large number is read as one resting on few scenarios.
+    code:
+      fn: randr.risk.measures.bootstrap_rel_se
+      from: res = []
+      to: return dict
+  - id: contributions-sum-to-es
+    title: Contributions add up to the ES
+    kind: diagnostic
+    tests: That the position contributions sum to the ES of the total P&L, and that every grouping sums to the same.
+    math: \sum_j C_j = \mathrm{ES}_a(\Pi \mathbf 1)
+    tolerance: Relative 1e-10 for the positions and 1e-12 for the groups, in the truth test.
+    on_fail: A test fails; the page's contribution table would not add to the headline.
+    code:
+      fn: randr.risk.contrib.euler
+  - id: sensitivities-affected-only
+    title: Positions a bump cannot move are not revalued
+    kind: drop
+    tests: That a bump of an index factor reprices only positions on that index, a Z-spread only its bond.
+    math: "\\text{positions} = \\{ p : u \\in \\mathrm{underlyings}(p) \\}"
+    tolerance: Set membership of the factor's index name in the position's underlying ids; no number.
+    on_fail: Other positions get no row for that factor; they are zero by construction, not measured.
+    code:
+      fn: randr.risk.sensitivities.affected
+  - id: sensitivities-keyrates-sum-to-parallel
+    title: Key-rate DV01s add up to the parallel DV01
+    kind: diagnostic
+    tests: That the deltas of the single par quotes of a curve sum to the delta of all its quotes bumped together.
+    math: \sum_k \Delta_k \approx \Delta_{\parallel}
+    tolerance: Relative 1e-5 in the truth test (3e-7 measured at the 0.01 bp bump; 11% off at 1 bp on a monotone convex curve).
+    on_fail: A test fails; a larger bump would make the key rates miss the parallel DV01.
+    code:
+      fn: randr.risk.sensitivities.curve_groups
+  - id: taylor-addon-nan-moves
+    title: A missing move counts as no move
+    kind: repair
+    tests: That a NaN scenario move of a factor does not make the P&L NaN.
+    math: m_{if} \leftarrow 0 \ \text{where}\ m_{if}\ \text{is NaN}
+    tolerance: Every NaN is replaced by 0 (np.nan_to_num).
+    on_fail: The scenario's P&L from that factor is zero; there is no warning.
+    code:
+      fn: randr.risk.taylor.taylor_pnl
+      from: m = np.nan_to_num
+      to: "col = {p: k"
+  - id: taylor-addon-unknown-factor
+    title: A sensitivity with no scenario column is skipped
+    kind: drop
+    tests: That rows of the sensitivity table for a name that is not a scenario factor (for example a parallel group) add nothing.
+    tolerance: Membership of the row's name in the list of factors.
+    on_fail: The row is skipped without a message; it adds zero to the P&L.
+    code:
+      fn: randr.risk.taylor.taylor_pnl
+      from: for (f, p), r in
+      to: if f in fx
+  - id: taylor-addon-no-grid-day
+    title: A day without a grid adds nothing to the residual
+    kind: drop
+    tests: That a scenario day on which an index has no vol grid contributes no residual.
+    math: \text{rows of } R_u \text{ dated in } [\mathrm{day}_i, \mathrm{end}_i] \text{ are summed once; a date with no row is no term}
+    tolerance: The block takes the rows that exist (positions found by searchsorted, clipped to the length of the table).
+    on_fail: The block's residual from that index is the sum over the days that do have rows.
+    code:
+      fn: randr.risk.addon.residual_pnl
+      from: c = np.concatenate
+      to: out += (c[e]
+  - id: backtest-min-look-days
+    title: A day needs history and a grid on both days
+    kind: drop
+    tests: That a day is forecast only with enough history behind it and a vol grid for every index on that day and the next.
+    math: i \ge \mathrm{MIN\_LOOK} \ \wedge\ \text{grid}_i \ \wedge\ \text{grid}_{i+1}
+    tolerance: 500 days of history (MIN_LOOK), and a grid for every index of the stored vol checks.
+    on_fail: The day is not in the plan and no forecast is made for it.
+    code:
+      fn: randr.risk.backtest.plan
+      expect: ["MIN_LOOK"]
+  - id: backtest-kupiec-impossible
+    title: An exception where none is expected
+    kind: raise
+    tests: That Kupiec's test does not take a log of zero when the expected rate is 0 or 1 and the data disagree.
+    math: p \le 0 \wedge x > 0 \ \text{or}\ p \ge 1 \wedge x < n \Rightarrow LR = \infty
+    tolerance: "Exact: p at or below 0 with any exception, or at or above 1 with any day without one."
+    on_fail: The function returns LR = inf and p-value 0, so the forecast is rejected; it does not raise a Python error.
+    code:
+      fn: randr.risk.backtest.kupiec
+      from: if (p <= 0.0
+      to: return dict(n=n, x=x, rate=rate, expected=p, lr=float("inf")
+  - id: backtest-christoffersen-sequence
+    title: Independence of exceptions
+    kind: diagnostic
+    tests: Whether an exception is more likely the day after an exception than after a calm day.
+    math: LR_{ind} \sim \chi^2_1, \qquad LR_{cc} \sim \chi^2_2
+    tolerance: The p-value of the chi-square tail; the code reports it and sets no threshold (the 5% line is a reader's choice).
+    on_fail: Nothing stops; clustered exceptions show as a small p-value.
+    code:
+      fn: randr.risk.backtest.christoffersen_cc
+  - id: backtest-acerbi-szekely-read
+    title: The tail is as big as forecast
+    kind: diagnostic
+    tests: That realised losses on exception days match the forecast ES.
+    math: Z_2 = 0 \ \text{when the tail is right};\ Z_2 < 0 \ \text{when losses exceed the forecast}
+    tolerance: Zero in expectation; the truth test holds a matched case to within 0.05; no pass line in the code.
+    on_fail: Nothing stops; a negative value says the ES is too small.
+    code:
+      fn: randr.risk.backtest.acerbi_szekely
+  - id: backtest-factor-left-out
+    title: A factor with no usable move is left out
+    kind: drop
+    tests: That a factor with no scenario move, a non-finite move, no realised move or no live point in the snapshot is not tested.
+    tolerance: Skipped when the realised move or any scenario move is not finite, all scenario moves are zero, or the factor is not in the live set (a dividend year that has passed).
+    on_fail: No row for that factor and day; it is absent from the factor table.
+    code:
+      fn: randr.risk.backtest.factor_exceptions
+      from: if (live is not None
+      to: continue

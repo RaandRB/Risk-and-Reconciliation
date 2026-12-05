@@ -29,7 +29,10 @@ def main():
     print(u["instruments"].groupby(["type", "status"]).size().unstack(fill_value=0).to_string())
     t = time.time()
     tables, fixes = market.build(raw, u, cleaner)
-    market.write(tables, fixes, out)
+    first, _ = market.build(raw, u, market.Cleaner(raw, first_print=True), listed=False)   # the data before any correction (A3)
+    corr = market.corrections(tables, first)
+    market.write(tables, fixes, out, corr)
+    print(f"corrections: {len(corr)} values changed after first publication, in {corr.table.nunique() if len(corr) else 0} tables")
     for k, v in tables.items():
         print(f"  {k}: {len(v):,} rows")
     print(f"market: done ({time.time() - t:.0f}s); fixes logged: {fixes.action.value_counts().to_dict()}")

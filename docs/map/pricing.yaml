@@ -1,0 +1,785 @@
+# Prices and NAV. OWNER: pricing writer.
+outputs:
+  - id: price-bond
+    title: Bond price
+    gist: The dirty price of each government bond per 100 of nominal, found by discounting its coupons and principal on the OIS curve plus the bond's own Z-spread.
+    inputs: [book, daily-market, ois-curve, bond-zspread]
+    steps:
+      - title: The bond becomes dated cash flows
+        in: The position's terms (coupon, maturity, currency, coupon frequency, issue date) and the valuation date.
+        out: The coupons and the principal still to be paid after the valuation date, with their dates.
+        text: |
+          A bond is a list of payments. The terms are turned into the bond object of the conventions package and its schedule is cut at the valuation date, so only the payments still ahead are kept. The coupon rate is stored as a decimal and the conventions object wants percent, hence the factor 100.
+        code:
+          - fn: randr.pricing.instruments.bond
+            from: bt = BondTerms
+            to: bt = BondTerms
+            note: The coupon is multiplied by 100 to go from decimal to percent.
+        uses: [randr.curves.bonds.bond_cashflows]
+      - title: Discount at OIS plus the bond's Z-spread
+        in: The cash flows $c_k$ at curve times $t_k$, the OIS curve $P(0,t)$ and the bond's Z-spread $z$.
+        out: The dirty price per 100 of nominal.
+        text: |
+          Each payment is discounted on the OIS curve and then by one more factor $e^{-z t}$, the same spread for all payments of the bond. The Z-spread is the bond's own risk factor ([[o:bond-zspread]]): it is the single number that makes this sum equal the market price on the day it was fitted. The book multiplies the result by quantity and divides by 100 to get a value per unit of nominal.
+        math: |
+          \mathrm{Dirty} = \sum_k c_k \, P(0,t_k)\, e^{-z\, t_k}
+        code:
+          - fn: randr.pricing.instruments.bond
+            from: return dirty
+            to: return dirty
+          - fn: randr.pricing.book.PRICERS
+            from: '"BOND"'
+            to: '"BOND"'
+            note: The pricing table divides the price by 100 for the bond.
+        uses: [randr.curves.bonds.dirty]
+        checks: [price-bond-zspread-present]
+      - title: Value and share of the discount factor
+        in: A discount factor requested at one time.
+        out: One float.
+        text: |
+          Every simple pricer asks the curve for one discount factor at a time. This helper wraps the curve call so that the result is a plain number, and is shared by the swap, option, barrier and variance pricers.
+        code:
+          - fn: randr.pricing.instruments.df1
+        uses: [randr.pricing.instruments.T_of, randr.conventions.instruments.CCY_CALENDAR]
+    derivation:
+      from:
+        - id: ois-curve
+          gives: "The OIS discount curve $P(0, t)$ bootstrapped from OIS swap quotes."
+        - id: bond-zspread
+          gives: "Each bond's constant Z-spread $z$ that reconciles its discounted cash flows to its market dirty price."
+        - id: book
+          gives: "The bond's coupon, maturity, frequency, currency, and position quantity."
+      steps:
+        - phase: "I. Bootstrap the OIS curve and bond Z-spread"
+          why: "Bond valuation discounts every future cash flow on the risk-free OIS curve shifted by a bond-specific spread $z$ calibrated to the market quote."
+          output: ois-curve
+          include: [3, 4]
+        - output: bond-zspread
+          include: [1, 2, 3]
+        - phase: "II. Discount the remaining bond cash flows"
+          why: "Cutting the bond's schedule at the valuation date gives the remaining coupons and principal $c_k$, which are discounted by $P(0, t_k)e^{-z t_k}$."
+          output: price-bond
+          include: [1, 2]
+  - id: price-irs
+    title: Interest rate swap value
+    gist: The value of the fixed-for-floating swap to the payer of fixed, with floating coupons projected on the IBOR curve and everything discounted on the OIS curve.
+    inputs: [book, daily-market, ois-curve, ibor-curve]
+    steps:
+      - title: The two legs get their periods
+        in: The swap's effective date, maturity, payment frequencies and the currency calendar.
+        out: A list of fixed accrual periods and a list of floating accrual periods.
+        text: |
+          The two legs usually pay at different frequencies, so each is scheduled on its own, backward from maturity and rolled with the modified-following rule on the currency's calendar.
+        code:
+          - fn: randr.conventions.instruments.irs_periods
+        uses: [randr.pricing.instruments.IBOR, randr.conventions.calendar.calendar, randr.conventions.schedule.schedule]
+      - title: Fixed leg on the OIS curve
+        in: The fixed rate $K$, the fixed day count, the OIS discount factors at each payment.
+        out: The present value of the fixed leg per unit of notional.
+        text: |
+          Only periods that end after today are still to be paid. Each is worth its rate times its year fraction times the discount factor of its payment date.
+        math: |
+          V_{\text{fix}} = K \sum_{k:\, e_k > d_0} a_k \, P(0,e_k)
+        code:
+          - fn: randr.pricing.instruments.irs
+            from: fixed = sum
+            to: fixed = sum
+        uses: [randr.conventions.daycount.yf, randr.conventions.daycount.times]
+      - title: Floating leg projected on the IBOR curve
+        in: The IBOR projection curve $P^{f}$, the OIS curve, the spread and, for the coupon in progress, its fixing.
+        out: The present value of the floating leg per unit of notional.
+        text: |
+          A future coupon is worth its forward rate times the accrual, paid at the end date and discounted on OIS. On the projection curve the forward rate over a period is the ratio of two discount factors, so the coupon is that ratio minus one, plus the spread times the accrual. The period already in progress is not projected: its rate was set at its start, so the stored fixing for that date is used.
+        math: |
+          V_{\text{flt}} = \sum_{j:\, e_j > d_0} \left( \frac{P^{f}(0,s_j)}{P^{f}(0,e_j)} - 1 + \tau_j\, \sigma \right) P(0,e_j)
+        code:
+          - fn: randr.pricing.instruments.irs
+            from: fl = 0.0
+            to: fl += (ps
+        checks: [price-irs-fixing-present]
+      - title: Sign for the side of the trade
+        in: The two leg values, the notional and the pay-fixed flag.
+        out: The value to the holder of the position.
+        text: |
+          The value is notional times floating minus fixed for the payer of fixed, and its negative for the receiver. The position's lot (long or short the terms) multiplies this later in the book.
+        math: |
+          V = N\,(V_{\text{flt}} - V_{\text{fix}}) \quad \text{(payer)}, \qquad V = -N\,(V_{\text{flt}} - V_{\text{fix}}) \quad \text{(receiver)}
+        code:
+          - fn: randr.pricing.instruments.irs
+            from: v = terms["notional"]
+            to: return v if
+      - title: The par rate that sets a new trade
+        in: The same terms with the fixed rate set to zero.
+        out: The fixed rate that makes the swap worth zero today.
+        text: |
+          With a fixed rate of zero the swap is worth only its floating leg, so dividing that by the annuity (the discounted year fractions of the fixed leg) gives the fixed rate that zeroes the value. This is the rule that sets the rate of a new trade.
+        math: |
+          K^{\text{par}} = \frac{V_{\text{flt}}}{\sum_k a_k\, P(0,e_k)}
+        code:
+          - fn: randr.pricing.instruments.irs_par
+    derivation:
+      from:
+        - id: ois-curve
+          gives: "The OIS discount curve $P(0, t)$ used to discount both the fixed and floating legs."
+        - id: ibor-curve
+          gives: "The IBOR projection curve $P^{f}(0, t)$ used to project forward floating rates $P^{f}(0, s_j)/P^{f}(0, e_j) - 1$."
+        - id: book
+          gives: "The swap's fixed rate $K$, notional $N$, payer/receiver side, spread $\\sigma$, schedules, and stored fixings for the period in progress."
+      steps:
+        - phase: "I. Build the discounting and projection curves"
+          why: "Multi-curve swap pricing requires an OIS curve for discounting cash flows and a separate IBOR curve for projecting future floating coupons."
+          output: ois-curve
+          include: [3, 4]
+        - output: ibor-curve
+          include: [2, 3]
+        - phase: "II. Schedule the legs and discount their cash flows"
+          why: "Each leg's future accrual periods are generated, the fixed leg is discounted on OIS, the floating leg is projected on IBOR (or read from the stored fixing if already started), and the net present value and par rate follow."
+          output: price-irs
+          include: [1, 2, 3, 4, 5]
+  - id: price-option
+    title: Listed option price
+    gist: The price of each listed European index option by Black's formula on the forward, with the volatility the fitted surface gives at that strike and expiry.
+    inputs: [book, daily-market, vol-surface, forwards, ois-curve]
+    steps:
+      - title: Forward, discount factor and volatility
+        in: The option's expiry and strike, the market's index forward, OIS curve and surface.
+        out: $T$, $F$, $\sigma(K,T)$ and the discount factor to $T$.
+        text: |
+          The time to expiry is on ACT/365F from the valuation date. The forward is the day's index forward at $T$ and the discount factor comes from the OIS curve of the option's currency. The volatility is read from the fitted surface at the option's own strike, not from a flat number.
+        code:
+          - fn: randr.pricing.instruments.option
+            from: u, T = terms
+            to: sig = iv1
+        uses: [randr.pricing.instruments.T_of, randr.pricing.instruments.iv1]
+        checks: [price-option-expired]
+      - title: Black on the forward
+        in: $F$, $K$, $\sigma$, $T$ and the discount factor.
+        out: The value of one option, times the contract multiplier.
+        text: |
+          Black's formula is the Black-Scholes price written on the forward, so the rate and the dividend never appear separately. The put follows from the call by put-call parity.
+        math: |
+          d_{1,2} = \frac{\ln(F/K) \pm \tfrac12 \sigma^2 T}{\sigma\sqrt T}, \qquad C = P(0,T)\,\big(F\,\Phi(d_1) - K\,\Phi(d_2)\big)
+
+          \text{Put} = C - P(0,T)\,(F - K)
+        code:
+          - fn: randr.pricing.black.black
+          - fn: randr.pricing.instruments.option
+            from: return float(terms["multiplier"]
+            to: return float(terms["multiplier"]
+    derivation:
+      from:
+        - id: forwards
+          gives: "The index forward $F(0, T)$ adjusted for discrete dividends."
+        - id: vol-surface
+          gives: "The arbitrage-free implied volatility $\\sigma(K, T) = \\sqrt{w(k, T)/T}$ at log-moneyness $k = \\ln(K/F)$."
+        - id: ois-curve
+          gives: "The OIS discount factor $P(0, T)$ to expiry."
+        - id: book
+          gives: "The option's strike $K$, expiry $T$, call/put type, and contract multiplier."
+      steps:
+        - phase: "I. Resolve the forward, discount factor, and implied volatility"
+          why: "Black's formula prices European index options directly off the forward $F$, the OIS discount factor $P(0, T)$, and the surface volatility at $(K, T)$."
+          output: forwards
+          include: [3, 4]
+        - output: vol-surface
+          include: [3, 4]
+        - phase: "II. Evaluate Black's formula on the forward"
+          why: "Substituting $F$, $K$, $\\sigma(K, T)$, and $P(0, T)$ into Black's formula gives the call price, with puts following by put-call parity."
+          output: price-option
+          include: [1, 2]
+  - id: price-barrier
+    title: Barrier option price
+    gist: The down-and-in put priced by a stochastic local volatility model that reprices the surface's vanillas, shown beside the closed-form value it replaces.
+    inputs: [book, daily-market, vol-surface, local-vol, forwards, ois-curve]
+    steps:
+      - title: Closed-form benchmark with a monitoring shift
+        in: Spot, strike, barrier, one volatility, rate and dividend yield.
+        out: A down-and-in put value for continuous, then daily, monitoring.
+        text: |
+          Reiner and Rubinstein give the down-and-in put for a continuously monitored barrier as a sum of normal terms, in Haug's form B minus C plus D. The contract is monitored on daily closes, which hits the barrier less often than continuous monitoring, so the Broadie-Glasserman-Kou shift moves the barrier away from the spot by the factor below. If the spot is already at or below the shifted barrier the put is knocked in and is a plain put.
+        math: |
+          H^{*} = H\, e^{-\beta\,\sigma\sqrt{\Delta t}}, \qquad \beta = {{randr.pricing.closed.BGK}}, \quad \Delta t = \tfrac{1}{252}
+
+          \mu = \frac{b - \tfrac12\sigma^2}{\sigma^2}, \qquad P_{\text{DI}} = B - C + D
+        code:
+          - fn: randr.pricing.closed.down_in_put_daily
+          - fn: randr.pricing.closed.rr_down_in_put
+            from: b = r - q
+            to: return float(B - C + D)
+        uses: [randr.pricing.closed.BGK, randr.pricing.instruments.barrier]
+      - title: Where the benchmark takes its inputs
+        in: The market's spot, forward, OIS curve and the surface's volatility at the strike.
+        out: The benchmark value in index points.
+        text: |
+          The rate and the dividend yield are backed out of the day's curves: $r$ from the OIS discount factor to expiry and $q$ from the forward-to-spot ratio. The volatility is the surface's at the strike, one flat number, which is what makes this only a benchmark. A barrier already knocked in (from the position state) is priced as a plain put.
+        math: |
+          r = -\frac{\ln P(0,T)}{T}, \qquad q = r - \frac{\ln(F/S)}{T}
+        code:
+          - fn: randr.pricing.instruments.barrier
+            from: ois = market.ois
+            to: return terms["quantity"] * down_in_put_daily
+        checks: [price-barrier-knocked-in]
+      - title: Variance of the instantaneous variance, from the Bergomi parameters
+        in: The stored Bergomi shape and the monthly estimates of $\nu$ and the spot-vol correlation.
+        out: The three Heston parameters $\rho$, $\xi$, $\kappa$.
+        text: |
+          The stochastic part of the model is Heston-like on a relative variance $V$ with mean 1. Its parameters are taken from the Bergomi fit of [[o:price-volswap]] so that one set of estimates serves both products: $\rho$ is the spot-vol correlation, $\xi$ equals Bergomi's $\nu$ (the two agree at $V=1$) and $\kappa$ is the fast mean-reversion $k_1$. The mixing weight $\eta$ then scales the vol of variance, and $\eta=0$ is the pure local volatility model.
+        math: |
+          \rho = \rho_{sv}, \qquad \xi = \nu, \qquad \kappa = k_1, \qquad \text{vol of } V = \eta\,\xi
+        code:
+          - fn: randr.pricing.slv.heston_part
+        uses: [randr.pricing.bergomi.load_bergomi]
+      - title: Calibrate the leverage by the particle method
+        in: The surface's local volatility $\sigma_{LV}$, the forward curve, $(\rho,\xi,\kappa,\eta)$ and a Monte Carlo seed.
+        out: A leverage function $L(t,S)$ tabulated by step and bin.
+        text: |
+          The model is $dS/S = (r-q)\,dt + L(t,S)\sqrt V\, dW$. Dupire's local volatility is the volatility that matches all vanillas, and it equals the model's volatility averaged over $V$, so the leverage must satisfy the equation below. At each daily step the particles are sorted by $\ln S$, split into equal-count bins, and the mean of $V$ in each bin estimates $E[V\,|\,S]$. The leverage is then the local vol over the square root of that mean, and the particles advance one step using it.
+        math: |
+          L(t,S)^2\; E\big[V_t \,\big|\, S_t = S\big] = \sigma_{LV}^2(t,S)
+        code:
+          - fn: randr.pricing.slv.calibrate
+            from: for i in range(n)
+            to: V = V + kappa
+          - fn: randr.pricing.slv.Leverage
+        uses: [randr.surfaces.localvol.local_vol, randr.pricing.slv.KG, randr.pricing.slv.STEPS_PER_YEAR]
+        checks: [price-barrier-bin-floor, price-barrier-bin-monotone]
+      - title: Price on independent paths
+        in: The calibrated leverage and fresh normals from the next seed.
+        out: The put value and its standard error per unit, discounted.
+        text: |
+          Pricing on the particles that calibrated the leverage would bias the price, since the noise in the leverage and in the payoff would come from the same draws. A second pass on independent normals is used. The path knocks in if a daily close is at or below the barrier, and the payoff is then a put on the final spot.
+        math: |
+          V_{\text{DI}} = P(0,T)\; E\big[\,\mathbf 1_{\min_i S_i \le H}\,(K - S_T)^+\big]
+        code:
+          - fn: randr.pricing.slv.simulate
+            from: for i in range(n)
+            to: knocked |=
+          - fn: randr.pricing.slv.put_price
+        uses: [randr.pricing.slv.barrier]
+      - title: Does the model reprice the surface
+        in: The calibrated leverage and the surface's grid nodes.
+        out: A grid of model implied vol minus surface implied vol.
+        text: |
+          The calibration is only worth trusting if the model returns the vanilla prices it was built from. At each grid node the out-of-the-money option is priced by Monte Carlo on the model's own forward, inverted for an implied volatility with Black and compared with the surface.
+        math: |
+          \Delta\sigma(k,T) = \sigma_{\text{model}}(k,T) - \sigma_{\text{surface}}(k,T)
+        code:
+          - fn: randr.pricing.slv.vanilla_errors
+            from: out = np.full
+            to: out[j, a] = iv
+        uses: [randr.pricing.black.black]
+        checks: [price-barrier-vanilla-reprice]
+    derivation:
+      from:
+        - id: local-vol
+          gives: "Dupire's local volatility $\\sigma_{\\mathrm{LV}}(t, S)$ derived from the arbitrage-free total-variance surface $w(k, t)$."
+        - id: forwards
+          gives: "The index forward curve $F(0, t)$ and implied dividend yield $q$."
+        - id: ois-curve
+          gives: "The OIS discount curve $P(0, t)$ and zero rate $r$."
+        - id: book
+          gives: "The barrier option's strike $K$, barrier $H$, expiry $T$, and whether it has already knocked in."
+      steps:
+        - phase: "I. Compute Dupire local volatility from the surface"
+          why: "A stochastic local volatility model matches all vanilla option prices by anchoring its leverage function $L(t, S)$ to Dupire's local volatility $\\sigma_{\\mathrm{LV}}(t, S)$."
+          output: local-vol
+          include: [1, 2, 3]
+        - phase: "II. Calibrate SLV leverage and price on independent paths"
+          why: "Taking the stochastic-variance parameters $(\\rho, \\xi, \\kappa)$ from the Bergomi fit, the particle method calibrates $L(t, S)$ to satisfy $L(t, S)^2 E[V_t \\mid S_t = S] = \\sigma_{\\mathrm{LV}}^2(t, S)$, and a fresh Monte Carlo pass prices the daily-monitored down-and-in put."
+          output: price-barrier
+          include: [3, 4, 5]
+  - id: price-varswap
+    title: Variance swap value
+    gist: The value of a variance swap, where the fair variance of the unobserved part is replicated by a strip of options read off the surface and the observed part is its realised variance.
+    inputs: [book, daily-market, vol-surface, forwards, ois-curve]
+    steps:
+      - title: Replicate the log contract from the surface
+        in: The surface's total variance $w(k,T)$, the forward $F$ and the expiry $T$.
+        out: The expected annualised variance $K_{\text{rep}}$ and the share of it that comes from far strikes.
+        text: |
+          The fair variance is the price of a portfolio of options weighted by one over strike squared (Carr and Madan). The out-of-the-money put below the forward and the out-of-the-money call above it are priced with Black on the surface's volatility at each strike. The integral is done in log strike with the trapezoid rule on 4000 nodes between $F/6$ and $6F$, and forward prices (no discounting) so that the answer is an expected variance.
+        math: |
+          K_{\text{rep}} = \frac{2}{T}\left( \int_0^F \frac{P(K)}{K^2}\,dK + \int_F^\infty \frac{C(K)}{K^2}\,dK \right) = \frac{2}{T}\int \frac{\mathrm{OTM}(K)}{K}\,dk
+        code:
+          - fn: randr.pricing.varswap.replicate
+        uses: [randr.pricing.varswap.LO, randr.pricing.varswap.HI]
+        checks: [price-varswap-wing-share]
+      - title: Blend the observed and the replicated parts
+        in: The realised sum of squared returns so far $S_2$ over $n$ observations, the total number $N$ of business days of the swap, $K_{\text{rep}}$.
+        out: The fair strike variance now.
+        text: |
+          Part of the life of the swap is already observed. Its realised variance, annualised on 252 days, is weighted by the share of observations done, and the rest of the life gets the replicated variance. Business days are counted on the currency's calendar. When the expiry has passed, or all observations are in, the answer is the realised variance alone.
+        math: |
+          RV = \frac{252\, S_2}{n}, \qquad w = \frac{n}{N}, \qquad K_{\text{fair}} = w\,RV + (1-w)\,K_{\text{rep}}
+        code:
+          - fn: randr.pricing.varswap.fair_variance
+        uses: [randr.conventions.calendar.calendar]
+        checks: [price-varswap-all-observed]
+      - title: Value against the strike
+        in: The fair variance, the strike volatility, the vega notional and the discount factor.
+        out: The value of the swap per unit of quantity, in its currency.
+        text: |
+          A variance swap pays a variance notional times the difference of realised variance and the strike variance. The variance notional is chosen so that the vega at the strike is the quoted vega notional, in vol points squared, hence the factor of 100 and the $10^4$.
+        math: |
+          N_{\text{var}} = \frac{\text{vega}}{2\,K_{\text{vol}}\cdot 100}, \qquad V = N_{\text{var}}\cdot 10^4\,\big(K_{\text{fair}} - K_{\text{vol}}^2\big)\,P(0,T)
+        code:
+          - fn: randr.pricing.varswap.variance_swap
+    derivation:
+      from:
+        - id: vol-surface
+          gives: "The implied total variance $w(k, T)$ across log-moneyness $k = \\ln(K/F)$ at expiry $T$."
+        - id: forwards
+          gives: "The index forward $F(0, T)$ used to separate out-of-the-money puts and calls."
+        - id: ois-curve
+          gives: "The OIS discount factor $P(0, T)$ to expiry."
+        - id: book
+          gives: "The strike volatility $K_{\\mathrm{vol}}$, vega notional, total business days $N$, and realised sum of squared returns $S_2$ over $n$ elapsed days."
+      steps:
+        - phase: "I. Read the implied variance slice from the surface"
+          why: "Model-free log-contract replication requires out-of-the-money Black option prices across a wide strip of strikes read from $w(k, T)$."
+          output: vol-surface
+          include: [3, 4]
+        - phase: "II. Replicate fair variance, blend realised variance, and discount"
+          why: "Integrating $\\mathrm{OTM}(K)/K$ in log-strike yields the forward fair variance $K_{\\mathrm{rep}}$, which is blended with realised variance $RV$ by elapsed day share $n/N$ and discounted against $K_{\\mathrm{vol}}^2$."
+          output: price-varswap
+          include: [1, 2, 3]
+  - id: price-volswap
+    title: Volatility swap value
+    gist: The value of a volatility swap from a two-factor Bergomi Monte Carlo that is anchored on the surface's variance-swap strip, shown beside a closed-form convexity benchmark.
+    inputs: [book, daily-market, vol-surface, forwards, ois-curve, price-varswap]
+    stored: [config/params.yaml]
+    steps:
+      - title: Fit the shape and the vol of variance from history
+        in: Daily at-the-money total variance by tenor bucket, per index.
+        out: The shape $(k_1, k_2, \theta, \rho_{12})$ once for all indices and a $\nu$ per index and month.
+        text: |
+          Under the model the daily log changes of the forward variance by tenor bucket have a known covariance made of two mean-reversion loadings. The off-diagonal entries of the sample covariance are fitted for the shape, over all indices at once, and the diagonal is left out because it carries the quote noise. With the shape fixed, $\nu^2$ has a closed form from least squares, and $\rho_{sv}$ is the correlation of the index return with the change of the shortest bucket.
+        math: |
+          C_{ij} = \nu^2\alpha^2\,\Delta t\left[(1-\theta)^2 L_i(k_1)L_j(k_1) + \theta^2 L_i(k_2)L_j(k_2) + \theta(1-\theta)\rho_{12}\big(L_i(k_1)L_j(k_2)+L_i(k_2)L_j(k_1)\big)\right]
+
+          \nu^2 = \frac{\langle M, C\rangle}{\langle M, M\rangle}
+        code:
+          - fn: randr.pricing.bergomi_fit.shape_matrix
+          - fn: randr.pricing.bergomi_fit.shape
+            from: def res
+            to: out.append
+          - fn: randr.pricing.bergomi_fit.nu_rho
+            from: nu = float
+            to: return nu
+        uses: [randr.pricing.bergomi_fit.loads, randr.pricing.bergomi_fit.fv_changes, randr.pricing.bergomi_fit.DT, randr.pricing.bergomi_fit.LO, randr.pricing.bergomi_fit.HI]
+        checks: [price-volswap-forward-variance-positive, price-volswap-nu-floor]
+      - title: Pick the parameters known on the day
+        in: The stored shape and the monthly estimates, and the valuation date.
+        out: A Bergomi parameter set.
+        text: |
+          Only the estimate made before the valuation date is used, so that a historical day is priced with what was known then. If the date precedes the table, the first estimate is used. The constant $\alpha$ makes $\nu$ the instantaneous volatility of $\ln \xi$.
+        math: |
+          \alpha = \frac{1}{\sqrt{(1-\theta)^2 + \theta^2 + 2\rho_{12}\,\theta(1-\theta)}}
+        code:
+          - fn: randr.pricing.bergomi.Bergomi
+          - fn: randr.pricing.bergomi.load_bergomi
+        checks: [price-volswap-point-in-time]
+      - title: Anchor the forward variance on the surface
+        in: The surface, the forward curve and the swap's expiry.
+        out: A strip of cumulative integrated variance $V(t) = t\,K_{\text{rep}}(t)$ at the grid expiries before $T$ and at $T$.
+        text: |
+          The starting forward variance curve $\xi_0(u)$ is the slope of the cumulative variance read from the variance swap replication of [[o:price-varswap]] at each grid expiry. Between nodes it is taken linear, so $\xi_0$ is piecewise constant. The cumulative variance is forced to be non-decreasing, because a negative forward variance would make the logarithm in the model undefined.
+        math: |
+          V(t) = t\,K_{\text{rep}}(t), \qquad \xi_0(u) = V'(u)
+        code:
+          - fn: randr.pricing.bergomi.xi0_strip
+        uses: [randr.surfaces.grid.GT, randr.pricing.varswap.replicate]
+        checks: [price-volswap-strip-monotone]
+      - title: Simulate the integrated variance
+        in: The strip, the parameters, a number of paths and a seed.
+        out: One draw of $I/T$ per path.
+        text: |
+          The two Ornstein-Uhlenbeck factors are stepped daily and combined into the forward variance. Each step carries the average of $\xi_0$ over the step times a martingale factor with the compensator subtracted, so the mean of $I$ is exactly $T K_{\text{rep}}$ and with $\nu \to 0$ the answer is the square root of $K_{\text{rep}}$, with no discretisation error. Half the paths are the mirror images of the others and the seed is shared with the base case, so a scenario and its base use the same random numbers.
+        math: |
+          v_t = \xi_0(t)\,\exp\!\big(y_t - \tfrac12\,\nu^2\alpha^2\,\mathrm{Var}_t\big), \qquad y_t = \nu\alpha\,\big[(1-\theta)X^1_t + \theta X^2_t\big]
+
+          \mathrm{Var}_t = \sum_{i,j} w_i w_j \rho_{ij}\,\frac{1 - e^{-(k_i+k_j)t}}{k_i+k_j}, \qquad \frac{I}{T} = \frac{1}{T}\sum_i v_{t_i}\,\Delta t
+        code:
+          - fn: randr.pricing.bergomi.integrated_variance
+            from: half = paths // 2
+            to: X = decay
+          - fn: randr.pricing.bergomi.ou_loads
+        uses: [randr.pricing.bergomi.STEPS_PER_YEAR, randr.pricing.bergomi.PARAMS]
+      - title: Fair vol and the value of the swap
+        in: The simulated $I/T$, the realised variance so far with its weight $w$, the strike vol and the vega notional.
+        out: The value per unit of quantity, in the swap's currency.
+        text: |
+          The payoff is the square root of the blend of realised and still-to-come variance. Its average over the paths is the fair volatility, and the value is the vega notional per vol point times the gap to the strike, discounted. When the expiry has passed or every observation is in, the fair vol is the square root of the realised variance.
+        math: |
+          \sigma_{\text{fair}} = E\sqrt{\,w\,RV + (1-w)\,I/T\,}, \qquad V = \text{vega}\cdot 100\,(\sigma_{\text{fair}} - K_{\text{vol}})\,P(0,T)
+        code:
+          - fn: randr.pricing.bergomi.vol_swap_fair
+          - fn: randr.pricing.bergomi.vol_swap
+            from: sq, n = state.var
+            to: return float
+        uses: [randr.pricing.ctx.PricingContext]
+      - title: Closed-form convexity benchmark
+        in: The fair variance, the share still to come and the variance-of-variance ratio $r$.
+        out: A benchmark value kept beside the Monte Carlo value.
+        text: |
+          By Jensen the fair vol is below the square root of the fair variance by a convexity term. With the relative variance of the realised variance set to a constant $r$ (0.05 in the pricing context) the benchmark is the expression below, applied to the part of the variance still to come. It is stored as a reserve column next to the Bergomi value.
+        math: |
+          \sigma_{\text{fair}} \approx \sqrt{K}\left(1 - \frac{r\,f^2}{8}\right)
+        code:
+          - fn: randr.pricing.closed.volswap_fair
+          - fn: randr.pricing.varswap.vol_swap
+        uses: [randr.pricing.ctx.PricingContext]
+    derivation:
+      from:
+        - id: price-varswap
+          gives: "The replicated fair variance $K_{\\mathrm{rep}}(t)$ across grid expiries $t \\le T$, which fixes cumulative variance $V(t) = t\\,K_{\\mathrm{rep}}(t)$."
+        - id: vol-surface
+          gives: "Historical daily ATM total-variance term structures used to estimate the two-factor Bergomi shape and vol-of-variance $\\nu$."
+        - id: ois-curve
+          gives: "The OIS discount factor $P(0, T)$ to expiry."
+        - id: book
+          gives: "The strike volatility $K_{\\mathrm{vol}}$, vega notional, and realised variance $RV$ with observation weight $w = n/N$."
+      steps:
+        - phase: "I. Anchor the forward-variance curve on replicated variance swaps"
+          why: "Differentiating the monotone-repaired cumulative variance strip $V(t) = t\\,K_{\\mathrm{rep}}(t)$ yields the piecewise-constant initial forward-variance curve $\\xi_0(u)$."
+          output: price-varswap
+          include: [1]
+        - output: price-volswap
+          include: [1, 2, 3]
+        - phase: "II. Simulate integrated variance and price the volatility swap"
+          why: "Stepping the two Ornstein-Uhlenbeck factors with martingale compensators produces antithetic paths of $I/T$, whose expected blended square root $\\sigma_{\\mathrm{fair}} = E\\sqrt{w\\,RV + (1-w)\\,I/T}$ is compared with $K_{\\mathrm{vol}}$ and discounted."
+          output: price-volswap
+          include: [4, 5]
+  - id: price-basket
+    title: Basket option price
+    gist: The price of the call on the composite of three indices, by Monte Carlo of correlated lognormal assets with a geometric basket as control variate.
+    inputs: [book, daily-market, vol-surface, forwards, ois-curve]
+    stored: [config/params.yaml]
+    steps:
+      - title: What each asset does in SEK
+        in: Each constituent's forward, its FX forward, its initial level and FX, and the surface's volatility at the initial level.
+        out: For asset $i$, the mean $\mu_i$ of its ratio to start, in logs, and $\sigma_i$.
+        text: |
+          Each index is converted to SEK. The FX rate is carried at its forward with no volatility of its own, and each asset's vol is read at one strike, its initial level. The expected ratio of the SEK level at expiry to its level at the start is set by the two forwards.
+        math: |
+          \mu_i = \ln\frac{F_i\; X_i(T)}{L_i\; X_i(0)}, \qquad \sigma_i = \sigma_{\text{surf}}(L_i, T)
+        code:
+          - fn: randr.pricing.basket.price
+            from: sig, logmu = np.zeros(n)
+            to: logmu[i] = np.log
+        uses: [randr.pricing.instruments.iv1, randr.pricing.instruments.T_of, randr.pricing.instruments.df1]
+      - title: Correlation
+        in: The stored correlation matrix of the three indices and an optional bump.
+        out: The correlation matrix used for the draw.
+        text: |
+          The correlation is held fixed from the stored parameters and cut to the constituents of the basket. The correlation sensitivity adds a bump to every off-diagonal entry.
+        math: |
+          \tilde\rho_{ij} = \rho_{ij} + b \qquad (i \ne j)
+        code:
+          - fn: randr.pricing.basket.basket_corr
+          - fn: randr.pricing.basket.price
+            from: if ctx.corr_bump
+            to: corr = corr + ctx
+        uses: [randr.pricing.basket.PARAMS]
+        checks: [price-basket-corr-psd]
+      - title: Sobol paths with mirror images
+        in: The correlation, $\sigma_i$, $\mu_i$, the expiry, the number of paths and a seed.
+        out: Basket ratios per path.
+        text: |
+          Scrambled Sobol normals are correlated with the Cholesky factor and used with their mirror images. The seed is part of the pricing context, so the base case and every scenario use the same numbers and a price difference is not noise.
+        math: |
+          R_i = \exp\!\big(\mu_i + \sigma_i\sqrt T\, z_i - \tfrac12\sigma_i^2 T\big), \qquad z = L\,\varepsilon
+        code:
+          - fn: randr.pricing.basket.price
+            from: m = int
+            to: ratio = np.exp
+        uses: [randr.pricing.ctx.PricingContext]
+      - title: A geometric basket as control variate
+        in: The arithmetic payoff and the geometric payoff on each path, and the geometric closed form.
+        out: A variance-reduced estimate with its standard error.
+        text: |
+          The geometric basket is lognormal, so its call has a closed form, and its payoff is highly correlated with that of the arithmetic basket. The Monte Carlo error of the geometric payoff is therefore known exactly, and subtracting it with the best coefficient removes most of the error of the arithmetic one. The standard error is taken over antithetic pairs.
+        math: |
+          \hat V = P(0,T)\; \overline{\Big( A - \beta\,(G - G^{\text{exact}}) \Big)}, \qquad \beta = \frac{\mathrm{Cov}(A,G)}{\mathrm{Var}(G)}
+        code:
+          - fn: randr.pricing.basket.geometric_call
+          - fn: randr.pricing.basket.price
+            from: arith = np.maximum
+            to: return BasketResult
+          - fn: randr.pricing.basket.BasketResult
+        checks: [price-basket-control-variate]
+      - title: Notional to SEK per position
+        in: The per-unit value in SEK and the notional.
+        out: The SEK value of the position per unit of quantity.
+        text: |
+          The basket is paid in SEK, so there is no conversion afterwards.
+        code:
+          - fn: randr.pricing.basket.basket
+    derivation:
+      from:
+        - id: forwards
+          gives: "Each constituent's equity forward $F_i(0, T)$ and FX forward $X_i(T)$ into SEK."
+        - id: vol-surface
+          gives: "Each constituent's implied volatility $\\sigma_i = \\sigma_{\\mathrm{surf}}(L_i, T)$ at its initial level $L_i$."
+        - id: ois-curve
+          gives: "The SEK OIS discount factor $P(0, T)$ to expiry."
+        - id: book
+          gives: "The basket weights, initial index levels $L_i$, initial FX rates $X_i(0)$, strike, and notional."
+      steps:
+        - phase: "I. Resolve SEK forwards and constituent volatilities"
+          why: "Converting each asset into SEK via its FX forward fixes its log-return drift $\\mu_i = \\ln((F_i X_i(T))/(L_i X_i(0)))$, while the surface supplies $\\sigma_i$."
+          output: forwards
+          include: [4, 6]
+        - output: vol-surface
+          include: [4]
+        - phase: "II. Simulate correlated paths with a geometric control variate"
+          why: "Correlating scrambled Sobol normals via the Cholesky factor of the correlation matrix yields terminal basket ratios, and subtracting the geometric basket's Monte Carlo error relative to its closed form reduces variance."
+          output: price-basket
+          include: [1, 2, 3, 4, 5]
+  - id: nav
+    title: Net asset value
+    gist: The sum in SEK of every position of the book on the day, with each position's share of the total.
+    inputs: [book, daily-market, price-bond, price-irs, price-option, price-barrier, price-varswap, price-volswap, price-basket]
+    steps:
+      - title: A pricer for each contract type
+        in: One position's type, its terms and the market.
+        out: The value of one unit in the instrument's currency.
+        text: |
+          Each contract type has one pricer. Index holdings are worth the spot and cash is worth one. The barrier and the vol swap use the model prices of [[o:price-barrier]] and [[o:price-volswap]], with the closed-form values kept alongside as a reserve column.
+        code:
+          - fn: randr.pricing.book.PRICERS
+          - fn: randr.pricing.book.BENCH
+        uses: [randr.pricing.instruments.barrier, randr.pricing.varswap.vol_swap, randr.pricing.instruments.option, randr.pricing.instruments.irs]
+        checks: [nav-fx-known]
+      - title: Quantity, currency and SEK
+        in: Each position's quantity on the date, its local unit value and the FX spot.
+        out: A table of local value, SEK value and benchmark value per position.
+        text: |
+          The local value is quantity times the pricer's value per unit. A position with zero quantity is not priced and is worth zero. Cash is the balance held in the state. The SEK value is the local value times the SEK rate of the position's currency.
+        math: |
+          V^{\text{SEK}}_p = q_p\; v_p\; \mathrm{fx}_{\text{ccy}(p)}
+        code:
+          - fn: randr.pricing.book.value
+            from: for p in book.positions
+            to: rows.append
+        uses: [randr.pricing.ctx.PricingContext, randr.book.fx.to_sek]
+      - title: Sum to NAV
+        in: The SEK value of every position.
+        out: The NAV and each position's share.
+        text: |
+          NAV is the sum of the SEK values and the share of position $p$ is its value divided by that sum.
+        math: |
+          \mathrm{NAV} = \sum_p V^{\text{SEK}}_p, \qquad s_p = \frac{V^{\text{SEK}}_p}{\mathrm{NAV}}
+        code:
+          - fn: randr.pricing.book.value
+            from: df["nav_share"]
+            to: return df
+          - fn: randr.pricing.book.nav
+    derivation:
+      from:
+        - id: book
+          gives: "Each position's quantity $q_p$ on the valuation date, currency $\\mathrm{ccy}(p)$, and native cash balances."
+        - id: daily-market
+          gives: "The SEK spot FX rate $\\mathrm{fx}_{\\mathrm{ccy}(p)}$ for every position currency."
+        - id: price-bond
+          gives: "Dirty unit prices for government bond positions."
+        - id: price-irs
+          gives: "Mark-to-market unit values for interest rate swaps."
+        - id: price-option
+          gives: "Unit prices for listed European index options."
+        - id: price-barrier
+          gives: "SLV unit prices for down-and-in barrier puts."
+        - id: price-varswap
+          gives: "Unit values for variance swaps."
+        - id: price-volswap
+          gives: "Two-factor Bergomi unit values for volatility swaps."
+        - id: price-basket
+          gives: "SEK unit values for cross-currency basket options."
+      steps:
+        - phase: "I. Aggregate position quantities and FX rates"
+          why: "NAV requires the active lot quantity $q_p$ of every contract and the spot FX rate into SEK."
+          output: book
+          include: [2, 3]
+        - phase: "II. Value each position and sum to NAV"
+          why: "Dispatching each contract type to its pricer yields the local unit value $v_p$, which is scaled by $q_p\\,\\mathrm{fx}_{\\mathrm{ccy}(p)}$ and summed across the book to obtain $\\mathrm{NAV}$ and position shares $s_p$."
+          output: nav
+          include: [1, 2, 3]
+checks:
+  - id: price-bond-zspread-present
+    title: Every bond has a fitted Z-spread
+    kind: raise
+    tests: The bond's Z-spread is looked up by its id in the market's table of Z-spreads.
+    math: z_{\text{id}} \in \mathcal Z
+    tolerance: Exact lookup by id; no default spread is ever used.
+    on_fail: The lookup raises a KeyError and the valuation of the day stops.
+    code:
+      fn: randr.pricing.instruments.bond
+      from: return dirty
+      to: return dirty
+  - id: price-irs-fixing-present
+    title: The coupon in progress has a stored fixing
+    kind: raise
+    tests: A floating period that started before today needs the fixing of its index on or before its start date.
+    math: r_j = \text{fixing}(s_j) + \sigma
+    tolerance: The last stored fixing on or before the period start is used; there is no limit on how old it may be.
+    on_fail: A missing index in the state raises a KeyError and a table with no fixing before the start raises an IndexError.
+    code:
+      fn: randr.pricing.instruments.irs
+      from: if s < d0
+      to: fl += tau
+  - id: price-option-expired
+    title: An expired option is worth zero
+    kind: gate
+    tests: The time to expiry is checked before the formula is called.
+    math: T \le 0 \Rightarrow V = 0
+    tolerance: Exactly $T \le 0$ on ACT/365F from the valuation date.
+    on_fail: The option returns 0.0 instead of dividing by zero.
+    code:
+      fn: randr.pricing.instruments.option
+      from: if T <= 0
+      to: return 0.0
+  - id: price-barrier-knocked-in
+    title: A knocked-in barrier is a plain put
+    kind: gate
+    tests: The position state says whether the barrier has been touched on a daily close, and the benchmark is switched to a vanilla put.
+    math: \text{knocked} \Rightarrow V = N\cdot \mathrm{Black}_{P}(F,K,\sigma,T)
+    tolerance: A boolean from the state; the closed form also treats a spot at or below the shifted barrier as knocked in.
+    on_fail: The barrier formula is skipped and the put is priced at the surface's volatility.
+    code:
+      fn: randr.pricing.instruments.barrier
+      from: if state.knocked
+      to: return terms["quantity"] * float
+  - id: price-barrier-bin-floor
+    title: Floor under the bin variance
+    kind: repair
+    tests: The mean of the relative variance in a bin is bounded away from zero before the division that gives the leverage.
+    math: L = \frac{\sigma_{LV}}{\sqrt{\max(\bar V,\,10^{-8})}}
+    tolerance: Floor of 1e-8 on the bin mean of $V$.
+    on_fail: The leverage is computed with the floor and the calibration goes on.
+    code:
+      fn: randr.pricing.slv.calibrate
+      from: Lc = sig
+      to: Lc = sig
+      expect: ["1e-8"]
+  - id: price-barrier-bin-monotone
+    title: Bin positions kept increasing
+    kind: repair
+    tests: The mean log spot of the bins must be non-decreasing for the leverage to be interpolated.
+    math: \bar x_1 \le \bar x_2 \le \dots \le \bar x_B
+    tolerance: A running maximum, after a tie-break of 1e-12 times the bin number.
+    on_fail: A bin whose mean is below its neighbour is lifted to it; no error is raised.
+    code:
+      fn: randr.pricing.slv.calibrate
+      from: cx = np.maximum.accumulate
+      to: cx = np.maximum.accumulate
+      expect: ["1e-12"]
+  - id: price-barrier-vanilla-reprice
+    title: The model reprices the surface's vanillas
+    kind: diagnostic
+    tests: At each grid node the model's out-of-the-money option is inverted for an implied volatility and compared with the surface.
+    math: \Delta\sigma = \sigma_{\text{model}} - \sqrt{w(k,T)/T}
+    tolerance: Nodes where the option is worth less than 1e-5 of the forward are left as NaN, and so are nodes where the inversion on [0.001, 3] fails. No pass level is applied in the code.
+    on_fail: Nothing raises. The grid of errors is returned for inspection.
+    code:
+      fn: randr.pricing.slv.vanilla_errors
+      from: if p < 1e-5
+      to: continue
+      expect: ["1e-5"]
+  - id: price-varswap-wing-share
+    title: How much of the variance comes from far strikes
+    kind: diagnostic
+    tests: The share of the replicated variance contributed by strikes outside the stated moneyness band.
+    math: \text{share} = \frac{\sum_{K<{{randr.pricing.varswap.LO}}F \,\cup\, K>{{randr.pricing.varswap.HI}}F} \mathrm{OTM}(K)/K\;\Delta k}{\sum \mathrm{OTM}(K)/K\;\Delta k}
+    tolerance: The band is 0.6 to 1.4 of the forward; the share is only reported, with no limit.
+    on_fail: Nothing happens. A large share means the number depends on the surface far from the money.
+    code:
+      fn: randr.pricing.varswap.replicate
+      from: out = (K
+      to: return float
+  - id: price-varswap-all-observed
+    title: Nothing left to replicate
+    kind: gate
+    tests: The expiry has passed, or the number of observations has reached the swap's total number of business days.
+    math: T \le 0 \;\lor\; n \ge N \Rightarrow K_{\text{fair}} = RV
+    tolerance: Exact comparison of integers and of $T$ with 0.
+    on_fail: The surface is not read; the fair variance is the realised one and the weight is 1.
+    code:
+      fn: randr.pricing.varswap.fair_variance
+      from: if T <= 0
+      to: return rv
+  - id: price-volswap-forward-variance-positive
+    title: Rows with a non-positive forward variance are dropped
+    kind: drop
+    tests: The forward variance by bucket, from differences of total variance, must be positive before a logarithm is taken.
+    math: \mathrm{fv}_{d,j} = \frac{\theta_{d,j} - \theta_{d,j-1}}{T_j - T_{j-1}} > 10^{-8}
+    tolerance: Threshold of 1e-8; a change is also dropped if either of its two days is dropped.
+    on_fail: The day is excluded from the covariance and from the return correlation.
+    code:
+      fn: randr.pricing.bergomi_fit.fv_changes
+      expect: ["1e-8"]
+  - id: price-volswap-nu-floor
+    title: Floor on the fitted vol of variance
+    kind: repair
+    tests: The least-squares value of $\nu^2$ is bounded before the square root.
+    math: \nu = \sqrt{\max(\nu^2, 10^{-6})}
+    tolerance: Floor of 1e-6 on $\nu^2$.
+    on_fail: A negative or tiny estimate becomes 0.001; no error is raised.
+    code:
+      fn: randr.pricing.bergomi_fit.nu_rho
+      from: nu = float
+      to: nu = float
+      expect: ["1e-6"]
+  - id: price-volswap-point-in-time
+    title: Only estimates made before the day are used
+    kind: gate
+    tests: The monthly estimates are filtered on their as-of date being strictly before the valuation date.
+    math: \text{asof} < d
+    tolerance: Strict inequality on dates; the first row is used when none qualifies.
+    on_fail: No error. For a date before the whole table the first estimate is used, which is not point in time.
+    code:
+      fn: randr.pricing.bergomi.load_bergomi
+      from: d = str
+      to: r = ok[-1]
+  - id: price-volswap-strip-monotone
+    title: Cumulative variance kept non-decreasing
+    kind: repair
+    tests: The variance swap strip across expiries must not fall, otherwise a forward variance is negative.
+    math: V(t_1) \le V(t_2) \le \dots
+    tolerance: A running maximum; no tolerance.
+    on_fail: A later node below an earlier one is raised to it, so the forward variance there is 0 and the model is stepped with $\xi=0$.
+    code:
+      fn: randr.pricing.bergomi.xi0_strip
+      from: return ts
+      to: return ts
+  - id: price-basket-corr-psd
+    title: Correlation must be positive definite
+    kind: raise
+    tests: The Cholesky factor of the (possibly bumped) correlation matrix is taken.
+    math: \tilde\rho = L L^{\top}
+    tolerance: Whatever numpy's Cholesky accepts; there is no clipping or repair.
+    on_fail: A matrix that is not positive definite raises LinAlgError and the position cannot be priced.
+    code:
+      fn: randr.pricing.basket.price
+      from: z = np.vstack
+      to: z = np.vstack
+  - id: price-basket-control-variate
+    title: The control variate is tied to its closed form
+    kind: diagnostic
+    tests: The Monte Carlo mean of the geometric payoff is stored beside its closed form, with the standard error.
+    math: \bar G - G^{\text{exact}}
+    tolerance: No limit in the code; the result carries value, standard error, the plain arithmetic mean, the geometric mean and the closed form.
+    on_fail: Nothing happens. A large gap between the two geometric values is a sign of a poor simulation.
+    code:
+      fn: randr.pricing.basket.price
+      from: gx = geometric_call
+      to: return BasketResult
+  - id: nav-fx-known
+    title: Every currency has an SEK rate
+    kind: raise
+    tests: The SEK rate of each position's currency is needed, directly or through the cross of EURUSD and USDSEK.
+    math: \mathrm{fx}_{EUR} = \mathrm{fx}_{EURUSD}\cdot\mathrm{fx}_{USDSEK} \quad\text{if EURSEK is not quoted}
+    tolerance: Exact lookup; only SEK, USD and EUR are known.
+    on_fail: Another currency raises a KeyError and the NAV of the day stops.
+    code:
+      fn: randr.book.fx.to_sek
+plumbing: []

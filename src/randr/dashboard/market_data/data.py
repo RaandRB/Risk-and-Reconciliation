@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from randr.marketdata import raw as rw
-from randr.marketdata.calendars import Calendars
+from randr.conventions.calendar import Calendars
 from randr.marketdata.vendors import DATASETS, local_calendar_for
 
 META = {(d.source, d.dataset): d for d in DATASETS}

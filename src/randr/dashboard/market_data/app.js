@@ -1,423 +1,448 @@
-"use strict";
-/* Market data monitor. All numbers come from DATA (built from data/raw). */
-const PAL = {
-  light: ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"],
-  dark:  ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"],
-};
-const SEQ = {
-  light: ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"],
-  dark:  ["#0f2c52", "#0f4a96", "#1b64be", "#257de0", "#519ced", "#84b9f3", "#cce3fd"],
-};
-const INK = {
-  light: { ink: "#14212A", ink2: "#55646C", grid: "#E2E7E5", axis: "#BAC4C1", paper: "#EEF1F0", surface: "#FFFFFF" },
-  dark:  { ink: "#E1E7E4", ink2: "#97A4AA", grid: "#243037", axis: "#46535B", paper: "#131A1F", surface: "#1A2329" },
-};
-const FONT = '"Schibsted Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif';
-const SECTIONS = [
-  { id: "check", title: "Morning check" },
-  { id: "rates", title: "Rates", intro: "Policy rates, overnight fixings, IBOR, OIS and government curves for SEK, EUR and USD. Levels in percent, changes in basis points." },
-  { id: "bonds", title: "Bonds", intro: "Swedish and German government bonds from bondfeed. Yield is solved here from the vendor's clean price and accrued interest, with annual coupons and continuous compounding." },
-  { id: "equity", title: "Equities", intro: "Closes, dividends and option-implied dividends for the Euro Stoxx 50, S&P 500 and OMX Stockholm 30. Index changes in percent, vol changes in vol points." },
-  { id: "vol", title: "Vol surfaces", intro: "End-of-day implied vol from volfeed: nine expiries from one week to two years, strikes from 60% to 140% of spot." },
-  { id: "fx", title: "FX", intro: "The fxfeed 15:00 Stockholm snapshot and the ECB reference rates. Changes in percent." },
-  { id: "quality", title: "Data quality", intro: "Every issue the checks found in the raw layer, newest first. Charts hide suspected outliers; this log keeps them." },
-];
-const KIND_ORDER = ["Missing delivery", "Late correction", "Suspected outlier", "Stale print", "Holiday republication"];
-const RANGES = [["3M", 3], ["1Y", 12], ["3Y", 36], ["All", 0]];
+const $q = (s, r = document) => r.querySelector(s);
+const el = (tag, attrs = {}, html) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) { if (v != null) e.setAttribute(k, v); } if (html != null) e.innerHTML = html; return e; };
+const NS = 'http://www.w3.org/2000/svg';
+const MINUS = '−';
+const sgn = (v, d) => (v > 0 ? '+' : v < 0 ? MINUS : '') + Math.abs(v).toFixed(d);
+const num = (v, d) => (v < 0 ? MINUS : '') + Math.abs(v).toLocaleString('en-GB', { minimumFractionDigits: d, maximumFractionDigits: d });
+const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const dOf = s => Math.round(Date.parse(s + 'T00:00Z') / 864e5);
+const fmtDay = (n, yr = true) => { const d = new Date(n * 864e5); return d.getUTCDate() + ' ' + MON[d.getUTCMonth()] + (yr ? ' ' + d.getUTCFullYear() : ''); };
+const fmtDate = s => fmtDay(dOf(s));
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const SLOT = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)'];
+const ASOF = dOf(DATA.asof);
 
-/* ---------------- color scheme ---------------- */
-const meta = document.querySelector('meta[name="color-scheme"]');
-const mq = matchMedia("(prefers-color-scheme: dark)");
-const scheme = () => meta.content === "dark" ? "dark" : meta.content === "light" ? "light" : (mq.matches ? "dark" : "light");
-function toggleScheme() {
-  const target = scheme() === "dark" ? "light" : "dark";
-  const sys = mq.matches ? "dark" : "light";
-  try { target === sys ? localStorage.removeItem("color-scheme") : localStorage.setItem("color-scheme", target); } catch (e) {}
-  meta.content = target === sys ? "light dark" : target;
-  repaint();
+// decode time series
+for (const c of Object.values(DATA.charts)) if (c.kind === 'time') for (const s of c.series) { let a = 0; s.x = s.dx.map(d => (a += d)); delete s.dx; }
+const series = (id, name) => DATA.charts[id].series.find(s => s.name === name);
+
+// ---------- formats ----------
+function fmtMove(c) {
+  if (c.unit === '%') return sgn(c.move, 2) + '%';
+  if (c.unit === 'bp') return sgn(c.move, 1) + ' bp';
+  if (c.unit === 'vol pts') return sgn(c.move, 2) + ' pt';
+  return sgn(c.move, 3);
 }
-mq.addEventListener("change", repaint);
-addEventListener("storage", e => { if (e.key === "color-scheme") { meta.content = e.newValue ?? "light dark"; repaint(); } });
+function fmtLevel(c, v = c.value) {
+  if (c.desk === 'Equities') return num(v, 2);
+  if (c.desk === 'FX') return num(v, 4);
+  if (c.desk === 'Rates') return c.levelUnit === 'bp' ? num(v, 1) + ' bp' : num(v, 3) + '%';
+  if (c.desk === 'Vol') return num(v, 2);
+  return num(v, 3);
+}
+const words = z => { const a = Math.abs(z); return a < 1 ? 'calm' : a < 2 ? 'a normal-sized move' : a < 3 ? 'unusual' : 'rare'; };
 
-/* ---------------- helpers ---------------- */
-const $ = (sel, root = document) => root.querySelector(sel);
-const el = (tag, attrs = {}, ...kids) => {
-  const n = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v == null || v === false) continue;
-    if (k === "class") n.className = v; else if (k === "html") n.innerHTML = v; else if (k === "style") n.style.cssText = v;
-    else n.setAttribute(k, v === true ? "" : v);
+// ---------- verdict ----------
+const cells = DATA.cells;
+for (const c of cells) if (DATA.flags[c.key]) c.flag = DATA.flags[c.key].word;
+const markets = cells.filter(c => !c.stale);
+const moved = markets.filter(c => Math.abs(c.z) >= 2).sort((a, b) => Math.abs(b.z) - Math.abs(a.z));
+const onTime = DATA.arrivals.filter(a => a.status === 'on time').length;
+const nArr = DATA.arrivals.length;
+const flagCount = Object.keys(DATA.flags).length;
+const flagNote = Object.values(DATA.flags).map(f => f.note).filter(Boolean).join(' · ') || 'none';
+const recentN = Object.values(DATA.recent).reduce((a, b) => a + b, 0);
+const staleVol = DATA.issues30.filter(i => i[2] === 'vol' && i[3] === 'Stale print').length;
+{
+  const top = moved[0];
+  const twoDay = top && top.gap > 1 ? ' over two sessions' : '';
+  const dataOk = onTime === nArr ? 'complete and usable' : 'incomplete';
+  const dayName = new Date(ASOF * 864e5).toLocaleDateString('en-GB', { weekday: 'short', timeZone: 'UTC' });
+  $q('#verdict').innerHTML = 'Data for ' + dayName + ' ' + fmtDay(ASOF) + ' is ' + dataOk + '. ' +
+    (top ? esc(top.name) + ' ' + (top.move < 0 ? 'fell ' : 'rose ') + fmtMove({ ...top, move: Math.abs(top.move) }).replace(/^\+/, '') + twoDay + ' (' + sgn(top.z, 1) + 'σ); ' + (moved.length === 1 ? 'every other market moved less than 2σ.' : (moved.length - 1) + ' more moved 2σ or more.') : 'No market moved 2σ or more.');
+  $q('#stats').innerHTML = [
+    ['Feeds on time', '<span class="ok-ic" aria-hidden="true">✓</span> ' + onTime + '<small>of ' + nArr + '</small>'],
+    ['Flags', flagCount + '<small>' + esc(flagNote) + '</small>'],
+    ['Moves of 2σ or more', moved.length + '<small>of ' + markets.length + ' markets</small>'],
+    ['Issues, last 30 days', recentN + '<small>' + staleVol + ' are stale vol prints</small>'],
+  ].map(([l, v]) => '<div class="stat"><div class="l">' + l + '</div><div class="v">' + v + '</div></div>').join('');
+  $q('#asof').textContent = 'As of ' + dayName + ' ' + fmtDay(ASOF) + ' · built ' + fmtDate(DATA.generated.slice(0, 10)).replace(/ \d{4}$/, '') + ' ' + DATA.generated.slice(11) + (DATA.age > 1 ? ', data ' + DATA.age + ' business days old' : DATA.age === 1 ? ', data 1 business day old' : '');
+}
+
+// ---------- the map ----------
+function cellBtn(c) {
+  const b = el('button', { type: 'button', class: 'cell ' + (c.tint || '') + (c.flag ? ' flagged' : ''), 'data-key': c.key });
+  const tag = c.flag ? '<span class="flag">' + c.flag + '</span>' : c.gap > 1 ? '<span class="tag" title="Move since ' + fmtDate(c.prev) + ': the market was closed in between">2-day</span>' : '';
+  b.innerHTML = '<span class="nm">' + esc(c.short) + tag + '</span><span class="mv">' + (c.stale ? fmtMove(c) : fmtMove(c)) + '</span><span class="sg">' + (c.z == null ? 'n/a' : sgn(c.z, 1) + 'σ') + '</span>';
+  b.setAttribute('aria-label', c.name + ': ' + (c.stale ? 'stale print, repeats ' + c.value : fmtMove(c) + ', ' + sgn(c.z, 1) + ' sigma, ' + words(c.z)) + (c.flag ? ', flag: ' + c.flag : '') + '. Open history.');
+  b.addEventListener('click', () => openCell(c));
+  return b;
+}
+function deskBlock(title, unitNote, list, subs) {
+  const d = el('div', { class: 'desk' });
+  d.innerHTML = '<h3>' + title + '<span>' + unitNote + '</span></h3>';
+  if (subs) for (const [h, l] of subs) { const s = el('div', { class: 'sub' }); s.innerHTML = '<h3><span>' + h + '</span></h3>'; const g = el('div', { class: 'cells' }); l.forEach(c => g.append(cellBtn(c))); s.append(g); d.append(s); }
+  else { const g = el('div', { class: 'cells' }); list.forEach(c => g.append(cellBtn(c))); d.append(g); }
+  return d;
+}
+const by = desk => cells.filter(c => c.desk === desk);
+{
+  const map = $q('#map');
+  const col1 = el('div');
+  col1.append(deskBlock('Equities', 'index, %', by('Equities')));
+  const fx = deskBlock('FX', 'spot, %', by('FX')); fx.style.marginTop = '14px'; col1.append(fx);
+  const ck = el('div', { class: 'desk' }); ck.style.marginTop = '14px';
+  ck.innerHTML = '<h3>FX sanity checks<span>levels, not moves</span></h3>';
+  const g = el('div', { class: 'cells' });
+  for (const c of DATA.checks) g.append(checkBtn(c));
+  ck.append(g);
+  col1.append(ck);
+  const bonds = by('Bonds'), groups = [...new Set(bonds.map(c => c.group))];
+  map.append(col1, deskBlock('Vol', 'vol points', by('Vol')),
+    deskBlock('Rates', 'change in bp', by('Rates')),
+    deskBlock('Bonds', 'clean price, pts', null, groups.map(g => [g, bonds.filter(c => c.group === g)])));
+  map.querySelector('.desk .sub').style.marginTop = '0';
+}
+function checkBtn(c) {
+  const b = el('button', { type: 'button', class: 'chk', 'data-key': c.key });
+  const hi = c.absPct >= 90;
+  const lo = Math.min(c.min, c.value), hiV = Math.max(c.max, c.value), W = 64, sx = v => 3 + (v - lo) / (hiV - lo) * (W - 6);
+  const svg = '<svg width="64" height="12" viewBox="0 0 64 12" aria-hidden="true"><line x1="' + sx(c.min) + '" x2="' + sx(c.max) + '" y1="6" y2="6" style="stroke:var(--rule-2)"/><rect x="' + sx(c.p5) + '" y="3" width="' + (sx(c.p95) - sx(c.p5)) + '" height="6" rx="2" style="fill:var(--band)"/><circle cx="' + sx(c.value) + '" cy="6" r="3.5" style="fill:var(--ink);stroke:var(--surface);stroke-width:1.5"/></svg>';
+  b.innerHTML = '<span class="nm">' + esc(c.short) + '</span><span class="mv">' + num(c.value, 1) + ' ' + c.unit + '</span>' + svg + '<span class="st' + (hi ? ' hi' : '') + '">' + (hi ? 'high' : 'usual') + '</span>';
+  b.title = 'Today ' + num(c.value, 1) + ' ' + c.unit + '; past-year 5–95% range ' + num(c.p5, 1) + ' to ' + num(c.p95, 1) + '; larger in size than ' + c.absPct + '% of past-year days';
+  b.setAttribute('aria-label', c.name + ': ' + num(c.value, 1) + ' ' + c.unit + ', ' + (hi ? 'high' : 'usual') + ' against the past year. Open history.');
+  b.addEventListener('click', () => openCheck(c));
+  return b;
+}
+
+// ---------- generic charts ----------
+function niceTicks(lo, hi, n = 4) {
+  const span = hi - lo || Math.abs(hi) || 1, step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= step0);
+  const t = []; for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-9; v += step) t.push(+v.toFixed(10));
+  return { t, step };
+}
+const tfmt = (v, step) => { const d = step >= 1 ? 0 : step >= 0.1 ? 1 : step >= 0.01 ? 2 : 3; return num(v, d); };
+function sv(tag, attrs, parent) { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); if (parent) parent.append(e); return e; }
+
+/* lineChart: series [{name, x, y, color, dash, shape}], xType 'time' | 'cat' | 'num' */
+function lineChart(host, o) {
+  host.innerHTML = '';
+  host.classList.add('chart');
+  const multi = o.series.length > 1;
+  if (multi && o.legend !== false) {
+    const l = el('div', { class: 'lgd' });
+    l.innerHTML = o.series.map(s => '<span><i class="' + (s.dash ? 'dash' : '') + '" style="background:' + s.color + ';color:' + s.color + '"></i>' + esc(s.name) + '</span>').join('');
+    host.append(l);
   }
-  for (const k of kids.flat()) if (k != null) n.append(k.nodeType ? k : document.createTextNode(k));
-  return n;
-};
-const fmtN = (v, d) => v == null ? "–" : v.toLocaleString("en-GB", { minimumFractionDigits: d, maximumFractionDigits: d });
-const fmtS = (v, d) => v == null ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + fmtN(Math.abs(v), d);
-const D = s => new Date(s + "T00:00:00Z");
-const longDate = s => D(s).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
-const weekday = s => D(s).toLocaleDateString("en-GB", { weekday: "long", timeZone: "UTC" });
-const shortDate = s => D(s).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
-const hhmm = h => { const m = Math.round(h * 60); const hh = Math.floor(m / 60) % 24, mm = m % 60; return String(hh).padStart(2, "0") + ":" + String(mm).padStart(2, "0"); };
-const ICON = {
-  good: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  warn: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8l6.6 12H1.4z" fill="currentColor"/><path d="M8 6.2v3.6M8 11.6v.3" stroke="var(--surface)" stroke-width="1.8" stroke-linecap="round"/></svg>',
-  bad: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.6" fill="currentColor"/><path d="M5.6 5.6l4.8 4.8M10.4 5.6l-4.8 4.8" stroke="var(--surface)" stroke-width="1.8" stroke-linecap="round"/></svg>',
-  idle: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
-};
-const badge = (cls, text) => el("span", { class: "badge " + cls, html: ICON[cls] + "<span>" + text + "</span>" });
-
-/* ---------------- navigation ---------------- */
-const recent = DATA.recent || {};
-function buildNav() {
-  const ol = $("#nav");
-  for (const s of SECTIONS) {
-    const n = recent[s.id] || 0;
-    const a = el("a", { href: "#" + s.id, "data-id": s.id }, el("span", {}, s.title),
-      n && s.id !== "quality" ? el("span", { class: "count num", "aria-label": n + " issues in the last 30 days", title: n + " issues in the last 30 days" }, String(n)) : null);
-    ol.append(el("li", {}, a));
-  }
-  $("#asof-short").textContent = "Data for " + shortDate(DATA.asof);
-  $("#built").textContent = DATA.generated;
-  $("#theme-btn").addEventListener("click", toggleScheme);
-}
-const views = {};
-function show(id) {
-  if (!SECTIONS.some(s => s.id === id)) id = "check";
-  for (const a of document.querySelectorAll(".nav a")) a.toggleAttribute("aria-current", false), a.dataset.id === id && a.setAttribute("aria-current", "page");
-  for (const [k, v] of Object.entries(views)) v.hidden = k !== id;
-  if (!views[id]) { views[id] = BUILD[id](); $("#main").append(views[id]); }
-  views[id].hidden = false;
-  document.title = SECTIONS.find(s => s.id === id).title + " · Market data monitor";
-  wake(id);
-}
-addEventListener("hashchange", () => { show(location.hash.slice(1)); scrollTo(0, 0); });
-
-/* ---------------- chart engine ---------------- */
-const charts = new Map();           // id -> {spec, node, section, visible, stale}
-const rangeOf = {};                 // section -> months (0 = all)
-const io = new IntersectionObserver(entries => {
-  for (const e of entries) {
-    const c = charts.get(e.target.dataset.chart);
-    c.visible = e.isIntersecting;
-    if (c.visible && c.stale) draw(c);
-  }
-}, { rootMargin: "300px 0px" });
-
-function figure(spec, section) {
-  const plot = el("div", { class: "plot", "data-chart": spec.id, role: "img", "aria-label": spec.title + ". " + (spec.sub || ""),
-    style: "--h:" + (spec.height || (spec.kind === "heat" ? 360 : 300)) + "px" });
-  const node = el("figure", { class: "fig" + (spec.wide ? " wide" : ""), "data-group": spec.group || null },
-    el("figcaption", {}, el("h3", {}, spec.title), spec.sub ? el("p", {}, spec.sub) : null),
-    plot, el("p", { class: "src" }, "Source: " + spec.source));
-  charts.set(spec.id, { spec, node: plot, section, visible: false, stale: true });
-  return node;
-}
-function wake(section) {
-  for (const c of charts.values()) if (c.section === section && !c.watched) { io.observe(c.node); c.watched = true; }
-}
-function repaint() { for (const c of charts.values()) { c.stale = true; if (c.visible && !c.node.closest("[hidden]")) draw(c); } }
-function restale(section) { for (const c of charts.values()) if (c.section === section) { c.stale = true; if (c.visible && !c.node.closest("[hidden]")) draw(c); } }
-
-function lowerBound(xs, v) { let lo = 0, hi = xs.length; while (lo < hi) { const m = (lo + hi) >> 1; xs[m] < v ? lo = m + 1 : hi = m; } return lo; }
-function windowStart(spec, months) {
-  const end = spec.series.reduce((m, s) => s.x.length && s.x[s.x.length - 1] > m ? s.x[s.x.length - 1] : m, "");
-  const first = spec.series.reduce((m, s) => s.x.length && s.x[0] < m ? s.x[0] : m, "9999");
-  if (!months) return [first, end];
-  const d = D(end); d.setUTCMonth(d.getUTCMonth() - months);
-  const st = d.toISOString().slice(0, 10);
-  return [st < first ? first : st, end];
-}
-function yExtent(series, x0, x1) {
-  let lo = Infinity, hi = -Infinity;
-  for (const s of series) {
-    const i0 = x0 == null ? 0 : lowerBound(s.x, x0), i1 = x1 == null ? s.y.length : lowerBound(s.x, x1 + "~");
-    for (let i = i0; i < i1; i++) { const v = s.y[i]; if (v == null) continue; if (v < lo) lo = v; if (v > hi) hi = v; }
-  }
-  if (!isFinite(lo)) return [0, 1];
-  const pad = (hi - lo || Math.abs(hi) || 1) * 0.08;
-  return [lo - pad, hi + pad];
-}
-function digits(lo, hi, unit) {
-  const r = Math.max(Math.abs(lo), Math.abs(hi));
-  if (unit === " bp" || unit === " pips") return 1;
-  return r < 10 ? 3 : r < 100 ? 2 : 1;
-}
-function endLabels(spec, xs, yr, T, height) {
-  // direct labels at each series' end, nudged apart so they never collide
-  const h = height - 40 - 34;
-  const pts = spec.series.map((s, i) => {
-    let j = s.y.length - 1; while (j >= 0 && s.y[j] == null) j--;
-    return { i, x: xs ? xs(s, j) : s.x[j], y: s.y[j], name: s.name.replace(/, \d.*$/, "") };
-  }).filter(p => p.y != null);
-  const toPx = y => (y - yr[0]) / (yr[1] - yr[0]) * h, toY = p => yr[0] + p / h * (yr[1] - yr[0]);
-  pts.sort((a, b) => a.y - b.y);
-  let prev = -Infinity;
-  for (const p of pts) { p.px = Math.max(toPx(p.y), prev + 14); prev = p.px; }
-  const over = prev - h; if (over > 0) for (const p of pts) p.px -= over;
-  return pts.map(p => ({ x: p.x, y: toY(p.px), text: p.name, showarrow: false, xanchor: "left", xshift: 7, yanchor: "middle",
-    font: { size: 12, color: T.ink2, family: FONT } }));
-}
-function baseLayout(T, height, spec) {
-  return {
-    height, autosize: true, font: { family: FONT, size: 12, color: T.ink2 },
-    paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
-    margin: { l: 52, r: 16, t: 40, b: 34 },
-    hoverlabel: { bgcolor: T.surface, bordercolor: T.axis, font: { family: FONT, color: T.ink, size: 12 } },
-    showlegend: spec.series && spec.series.length > 1,
-    legend: { orientation: "h", x: 0, xanchor: "left", y: 1.02, yanchor: "bottom", font: { color: T.ink2, size: 12 }, itemclick: "toggle", itemdoubleclick: "toggleothers" },
-    xaxis: { gridcolor: T.grid, linecolor: T.axis, tickcolor: T.axis, zeroline: false, showline: true, ticks: "outside", ticklen: 4, automargin: true },
-    yaxis: { gridcolor: T.grid, zeroline: !!spec.zero, zerolinecolor: T.axis, zerolinewidth: 1, showline: false, ticksuffix: spec.unit === "%" ? "%" : "", automargin: true },
-  };
-}
-function draw(c) {
-  const spec = c.spec, s = scheme(), T = INK[s], P = PAL[s];
-  const height = spec.height || (spec.kind === "heat" ? 360 : 300);
-  const L = baseLayout(T, height, spec);
-  let traces = [];
-  const unit = spec.unit || "";
-  const nameOf = i => spec.series[i].name;
-  if (spec.kind === "time") {
-    const [x0, x1] = windowStart(spec, rangeOf[c.section] ?? 12);
-    const yr = yExtent(spec.series, x0, x1);
-    const dg = digits(yr[0], yr[1], unit);
-    traces = spec.series.map(sr => ({
-      type: "scattergl" in Plotly.PlotSchema.get().traces && sr.x.length > 4000 ? "scattergl" : "scatter",
-      mode: "lines", name: sr.name, x: sr.x, y: sr.y,
-      line: { color: P[sr.slot], width: 2, shape: sr.shape || "linear", dash: sr.dash || "solid" },
-      hovertemplate: "%{y:." + dg + "f}" + unit + "<extra>" + sr.name + "</extra>",
-    }));
-    Object.assign(L.xaxis, { type: "date", range: [x0, x1], hoverformat: "%a %-d %b %Y" });
-    Object.assign(L.yaxis, { range: yr });
-    L.hovermode = "x unified";
-    if (spec.series.length >= 2 && spec.series.length <= 4 && !spec.legend_only) {
-      L.annotations = endLabels(spec, null, yr, T, height);
-      L.margin.r = 14 + 7 * Math.max(...L.annotations.map(a => a.text.length));
-    }
-  } else if (spec.kind === "curve") {
-    const yr = yExtent(spec.series);
-    const dg = digits(yr[0], yr[1], unit);
-    traces = spec.series.map(sr => ({
-      type: "scatter", mode: "lines+markers", name: sr.name, x: sr.x, y: sr.y, text: sr.text,
-      line: { color: P[sr.slot], width: 2 }, marker: { size: 7, color: P[sr.slot], line: { color: T.paper, width: 2 } },
-      hovertemplate: (sr.text ? "%{text}: " : "") + "%{y:." + dg + "f}" + unit + "<extra>" + sr.name + "</extra>",
-    }));
-    Object.assign(L.yaxis, { range: yr });
-    L.hovermode = spec.logx ? "closest" : "x unified";
-    if (spec.logx) Object.assign(L.xaxis, { type: "log", tickvals: [0.25, 0.5, 1, 2, 5, 10, 20, 30], ticktext: ["3M", "6M", "1Y", "2Y", "5Y", "10Y", "20Y", "30Y"] });
-    else {
-      const cats = [...new Set(spec.series.flatMap(s => s.x.map(String)))];
-      if (cats.every(c => /^-?\d+(\.\d+)?$/.test(c))) cats.sort((a, b) => a - b);
-      L.xaxis.categoryorder = "array"; L.xaxis.categoryarray = cats;
-      traces.forEach(t => t.x = t.x.map(String));
-    }
-    if (!spec.logx) Object.assign(L.xaxis, { type: "category", title: spec.xunit ? { text: "strike, " + spec.xunit, font: { size: 12 } } : undefined });
-    if (spec.xunit) L.xaxis.ticksuffix = "%";
-  } else if (spec.kind === "bar") {
-    const sr = spec.series[0];
-    traces = [{ type: "bar", x: sr.x, y: sr.y, name: sr.name, marker: { color: P[sr.slot] },
-      hovertemplate: "%{x|%b %Y}: %{y:.1f}" + unit + "<extra></extra>" }];
-    Object.assign(L.xaxis, { type: "date" });
-    L.barcornerradius = 3; L.bargap = 0.3; L.showlegend = false; L.margin.t = 12;
-  } else if (spec.kind === "stack") {
-    traces = spec.series.map(sr => ({ type: "bar", name: sr.name, x: sr.x, y: sr.y, marker: { color: P[sr.slot], line: { color: T.paper, width: 1.5 } },
-      hovertemplate: "%{y}<extra>" + sr.name + "</extra>" }));
-    L.barmode = "stack"; L.bargap = 0.25; L.hovermode = "x unified"; Object.assign(L.xaxis, { type: "category" });
-  } else if (spec.kind === "heat") {
-    const ramp = SEQ[s], H = spec.heat;
-    const zero = unit === " issues";
-    const scale = zero ? [[0, T.paper], [1e-6, ramp[0]], ...ramp.slice(1).map((c, i) => [(i + 1) / (ramp.length - 1), c])]
-      : ramp.map((c, i) => [i / (ramp.length - 1), c]);
-    traces = [{ type: "heatmap", x: H.x, y: H.y, z: H.z, colorscale: scale, xgap: zero ? 1 : 2, ygap: zero ? 1 : 2,
-      hovertemplate: "%{y}, %{x}: %{z}" + unit + "<extra></extra>",
-      colorbar: { thickness: 10, outlinewidth: 0, tickfont: { color: T.ink2, size: 11 }, ticksuffix: unit === "%" ? "%" : "", len: 0.9 } }];
-    L.showlegend = false; L.margin.t = 8;
-    Object.assign(L.xaxis, { type: "category", showgrid: false, showline: false, ticks: "" });
-    Object.assign(L.yaxis, { type: "category", showgrid: false, autorange: "reversed", ticksuffix: "" });
-    if (zero) { L.margin.l = 200; L.plot_bgcolor = T.paper; }
-  }
-  Plotly.react(c.node, traces, L, { displayModeBar: false, responsive: true });
-  c.stale = false;
-}
-
-/* ---------------- shared view parts ---------------- */
-function head(sec) {
-  return el("div", { class: "view-head" }, el("h2", {}, sec.title), sec.intro ? el("p", {}, sec.intro) : null);
-}
-function view(id) { return el("section", { class: "view", id: "view-" + id, "aria-labelledby": "h-" + id }); }
-function seg(name, label, options, value, onchange) {
-  const fs = el("fieldset", { class: "seg" }, el("legend", {}, label));
-  const opts = el("div", { class: "opts" });
-  for (const [txt, v] of options) {
-    const inp = el("input", { type: "radio", name, value: String(v), checked: v === value });
-    inp.addEventListener("change", () => onchange(v));
-    opts.append(el("label", {}, inp, el("span", {}, txt)));
-  }
-  fs.append(opts);
-  return fs;
-}
-function rangeControl(section) {
-  rangeOf[section] = 12;
-  return seg("range-" + section, "History", RANGES, 12, v => { rangeOf[section] = v; restale(section); });
-}
-function tableWrap(captionText, sub, headRow, rows, opts = {}) {
-  const id = "cap-" + Math.random().toString(36).slice(2, 8);
-  const t = el("table", {}, el("caption", { id }, captionText, sub ? el("small", {}, sub) : null),
-    el("thead", {}, el("tr", {}, headRow.map(h => el("th", { scope: "col", class: h.r ? "r" : null }, h.t)))), el("tbody", {}, rows));
-  return el("div", { class: "table-wrap" + (opts.short ? " short" : "") + (opts.deferred ? " deferred" : ""), tabindex: "0", role: "region", "aria-labelledby": id }, t);
-}
-function snapshot(rows) {
-  const unit = { rate: ["%", "bp", 1, 3], level: ["", "%", 2, 2], vol: ["%", "pts", 2, 2], fx: ["", "%", 2, 4] };
-  const body = rows.map(r => {
-    const [u, cu, cd, vd] = unit[r.kind];
-    const late = r.behind > 1;
-    return el("tr", {},
-      el("th", { scope: "row" }, r.label),
-      el("td", { class: "r" }, fmtN(r.value, vd) + u),
-      el("td", {}, late ? badge("warn", shortDate(r.date) + ", " + r.behind + " days behind") : el("span", { class: "num" }, shortDate(r.date))),
-      ...r.chg.map(c => el("td", { class: "r" + (c === 0 ? " zero" : "") }, fmtS(c, cd) + (c == null ? "" : (cu === "%" ? "%" : " " + cu)))),
-      el("td", { class: "muted" }, r.source));
+  const W = Math.max(220, host.clientWidth), H = o.height || 190, m = { l: 46, r: 12, t: 8, b: 22 };
+  const svg = sv('svg', { viewBox: '0 0 ' + W + ' ' + H, height: H, role: 'img', 'aria-label': o.label || '' });
+  host.append(svg);
+  // visible data
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+  const xv = o.xType === 'cat' ? null : null;
+  const vis = o.series.map(s => {
+    const idx = [];
+    s.x.forEach((x, i) => { const xx = o.xType === 'cat' ? i : x; if (s.y[i] == null) return; if (o.xmin != null && xx < o.xmin) return; idx.push(i); });
+    return idx;
   });
-  return tableWrap("Latest values", "Changes are measured against the last value on or before one day, one week and one month earlier.",
-    [{ t: "Series" }, { t: "Last", r: 1 }, { t: "Value date" }, { t: "1 day", r: 1 }, { t: "1 week", r: 1 }, { t: "1 month", r: 1 }, { t: "Source" }], body, { short: true });
-}
-function chartGrid(specs, section) {
-  return el("div", { class: "charts" }, specs.map(s => figure(s, section)));
+  o.series.forEach((s, k) => vis[k].forEach(i => { const xx = o.xType === 'cat' ? i : s.x[i]; xmin = Math.min(xmin, xx); xmax = Math.max(xmax, xx); ymin = Math.min(ymin, s.y[i]); ymax = Math.max(ymax, s.y[i]); }));
+  for (const h of (o.hlines || [])) { ymin = Math.min(ymin, h.y); ymax = Math.max(ymax, h.y); }
+  if (o.xmin != null && o.xType === 'time') xmin = o.xmin;
+  if (!isFinite(ymin)) return;
+  const pad = (ymax - ymin) * 0.06 || Math.abs(ymax) * 0.05 || 1;
+  const yt = niceTicks(ymin - pad, ymax + pad, H > 160 ? 4 : 3);
+  const y0 = Math.min(ymin - pad, yt.t[0]), y1 = Math.max(ymax + pad, yt.t[yt.t.length - 1]);
+  const lx = v => o.logx ? Math.log(v) : v;
+  const X = v => m.l + (lx(v) - lx(xmin)) / ((lx(xmax) - lx(xmin)) || 1) * (W - m.l - m.r);
+  const Y = v => H - m.b - (v - y0) / (y1 - y0) * (H - m.t - m.b);
+  const g = sv('g', { class: 'grid' }, svg);
+  for (const t of yt.t) { sv('line', { x1: m.l, x2: W - m.r, y1: Y(t), y2: Y(t) }, g); const tx = sv('text', { x: m.l - 6, y: Y(t) + 3.5, 'text-anchor': 'end' }, svg); tx.textContent = tfmt(t, yt.step) + (o.unitTick || ''); }
+  if (y0 < 0 && y1 > 0) sv('line', { x1: m.l, x2: W - m.r, y1: Y(0), y2: Y(0), style: 'stroke:var(--rule-2)' }, svg);
+  // x ticks
+  const xticks = [];
+  if (o.xType === 'time') {
+    const span = xmax - xmin, d0 = new Date(xmin * 864e5);
+    const stepM = span > 1200 ? 12 : span > 500 ? 6 : span > 200 ? 3 : 1;
+    let y = d0.getUTCFullYear(), mo = d0.getUTCMonth() + 1;
+    while (true) { if (mo > 11) { y++; mo -= 12; } if (mo % stepM === 0 || stepM === 1) { const n = Date.UTC(y, mo, 1) / 864e5; if (n > xmax) break; xticks.push([n, mo === 0 ? String(y) : MON[mo] + (stepM >= 3 ? '' : '')]); } mo++; if (xticks.length > 30) break; }
+  } else if (o.xType === 'cat') {
+    const labs = o.series[0].x, every = Math.ceil(labs.length / Math.max(2, Math.floor((W - m.l - m.r) / 34)));
+    labs.forEach((l, i) => { if (i % every === 0) xticks.push([i, l]); });
+  } else {
+    const s0 = o.series[0];
+    if (s0.text) s0.x.forEach((x, i) => xticks.push([x, s0.text[i]]));
+    else { const nt = niceTicks(xmin, xmax, 5); nt.t.forEach(t => xticks.push([t, tfmt(t, nt.step) + (o.xUnit || '')])); }
+  }
+  let lastR = -1e9;
+  for (const [v, l] of xticks) { const x = X(v); if (x < m.l - 1 || x > W - m.r + 1) continue; const wl = l.length * 6; if (x - wl / 2 < lastR + 6) continue; lastR = x + wl / 2; const t = sv('text', { x, y: H - 6, 'text-anchor': 'middle' }, svg); t.textContent = l; sv('line', { x1: x, x2: x, y1: H - m.b, y2: H - m.b + 3, style: 'stroke:var(--rule-2)' }, svg); }
+  sv('line', { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, style: 'stroke:var(--rule-2)' }, svg);
+  for (const h of (o.hlines || [])) { sv('line', { x1: m.l, x2: W - m.r, y1: Y(h.y), y2: Y(h.y), style: 'stroke:var(--ink-3);stroke-dasharray:3 3' }, svg); if (h.label) { const t = sv('text', { x: W - m.r, y: Y(h.y) - 3, 'text-anchor': 'end' }, svg); t.textContent = h.label; } }
+  // lines
+  o.series.forEach((s, k) => {
+    const pts = vis[k].map(i => [X(o.xType === 'cat' ? i : s.x[i]), Y(s.y[i])]);
+    if (!pts.length) return;
+    let d = '';
+    pts.forEach((p, j) => { if (j === 0) d += 'M' + p[0].toFixed(1) + ' ' + p[1].toFixed(1); else if (s.shape === 'hv') d += 'H' + p[0].toFixed(1) + 'V' + p[1].toFixed(1); else d += 'L' + p[0].toFixed(1) + ' ' + p[1].toFixed(1); });
+    sv('path', { d, fill: 'none', style: 'stroke:' + s.color + ';stroke-width:' + (o.thin ? 1.5 : 2) + ';stroke-linejoin:round;stroke-linecap:round' + (s.dash ? ';stroke-dasharray:2 4' : '') }, svg);
+    if (o.xType !== 'time' && pts.length < 25) pts.forEach(p => sv('circle', { cx: p[0], cy: p[1], r: 3, style: 'fill:' + s.color + ';stroke:var(--surface);stroke-width:1.5' }, svg));
+    else { const p = pts[pts.length - 1]; sv('circle', { cx: p[0], cy: p[1], r: 3.5, style: 'fill:' + s.color + ';stroke:var(--surface);stroke-width:2' }, svg); }
+  });
+  // hover
+  const tip = el('div', { class: 'tip' }); host.append(tip);
+  const cross = sv('line', { y1: m.t, y2: H - m.b, style: 'stroke:var(--ink-3);display:none' }, svg);
+  const dots = o.series.map(s => sv('circle', { r: 4, style: 'fill:' + s.color + ';stroke:var(--surface);stroke-width:2;display:none' }, svg));
+  const ov = sv('rect', { x: m.l, y: 0, width: W - m.l - m.r, height: H, fill: 'transparent' }, svg);
+  const valFmt = o.fmt || (v => num(v, 2));
+  ov.addEventListener('pointermove', ev => {
+    const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) * W / r.width;
+    let rows = [], hx = null, lbl = '';
+    o.series.forEach((s, k) => {
+      let best = -1, bd = Infinity;
+      for (const i of vis[k]) { const d = Math.abs(X(o.xType === 'cat' ? i : s.x[i]) - px); if (d < bd) { bd = d; best = i; } }
+      if (best < 0 || bd > 30) { dots[k].style.display = 'none'; return; }
+      const xx = o.xType === 'cat' ? best : s.x[best];
+      if (hx == null) { hx = X(xx); lbl = o.xType === 'time' ? fmtDay(s.x[best]) : o.xType === 'cat' ? s.x[best] : (s.text ? s.text[best] : num(s.x[best], 0) + (o.xUnit || '')); }
+      dots[k].setAttribute('cx', X(xx)); dots[k].setAttribute('cy', Y(s.y[best])); dots[k].style.display = '';
+      rows.push('<div>' + (multi ? '<i class="k" style="background:' + s.color + '"></i>' + esc(s.name) + ' ' : '') + '<b>' + valFmt(s.y[best]) + '</b></div>');
+    });
+    if (hx == null) return;
+    cross.setAttribute('x1', hx); cross.setAttribute('x2', hx); cross.style.display = '';
+    tip.innerHTML = '<div>' + esc(lbl) + '</div>' + rows.join('');
+    tip.style.display = 'block';
+    const hw = host.clientWidth, tw = tip.offsetWidth, left = hx * hw / W;
+    tip.style.left = Math.max(0, Math.min(hw - tw, left + 12 + tw > hw ? left - tw - 12 : left + 12)) + 'px';
+    tip.style.top = (host.querySelector('.lgd') ? host.querySelector('.lgd').offsetHeight : 0) + 4 + 'px';
+  });
+  ov.addEventListener('pointerleave', () => { tip.style.display = 'none'; cross.style.display = 'none'; dots.forEach(d => d.style.display = 'none'); });
 }
 
-/* ---------------- views ---------------- */
-const BUILD = {};
-BUILD.check = () => {
-  const v = view("check");
-  const A = DATA.arrivals, asof = DATA.asof;
-  const late = A.filter(a => a.status === "late"), miss = A.filter(a => a.status === "missing"), due = A.filter(a => a.status !== "not due");
-  const lastWeek = DATA.issues.filter(i => i[0] > (() => { const d = D(asof); d.setUTCDate(d.getUTCDate() - 7); return d.toISOString().slice(0, 10); })());
-  let verdict;
-  if (!late.length && !miss.length) verdict = [el("b", {}, "All " + due.length + " feeds arrived inside their usual window."), " "];
-  else verdict = [el("b", {}, (late.length ? late.length + " late" : "") + (late.length && miss.length ? ", " : "") + (miss.length ? miss.length + " missing" : "") + " out of " + due.length + " feeds."), " "];
-  verdict.push(lastWeek.length + " issues logged in the past week, " + lastWeek.filter(i => i[3] === "Missing delivery" || i[3] === "Suspected outlier").length + " of them missing files or suspected bad prints.");
-  v.append(el("div", {}, el("h2", { class: "day", id: "h-check" }, el("span", { class: "weekday" }, weekday(asof)), longDate(asof)),
-    el("p", { class: "verdict" }, verdict)));
+function histChart(host, moves, today, sd, fmtV, label) {
+  host.innerHTML = ''; host.classList.add('chart');
+  const W = Math.max(240, host.clientWidth), H = 150, m = { l: 12, r: 12, t: 18, b: 22 };
+  const lim = Math.max(...moves.map(Math.abs), Math.abs(today)) * 1.05;
+  const nb = 31, bw = 2 * lim / nb, counts = new Array(nb).fill(0);
+  moves.forEach(v => counts[Math.min(nb - 1, Math.floor((v + lim) / bw))]++);
+  const X = v => m.l + (v + lim) / (2 * lim) * (W - m.l - m.r), cmax = Math.max(...counts);
+  const Y = c => H - m.b - c / cmax * (H - m.t - m.b);
+  const svg = sv('svg', { viewBox: '0 0 ' + W + ' ' + H, height: H, role: 'img', 'aria-label': label }); host.append(svg);
+  const pw = (W - m.l - m.r) / nb;
+  counts.forEach((c, i) => { if (!c) return; const x = m.l + i * pw + 1, w = Math.min(24, pw - 2), h = H - m.b - Y(c); sv('rect', { x, y: Y(c), width: Math.max(1, w), height: h, rx: Math.min(2, w / 2), style: 'fill:var(--band)' }, svg); });
+  for (const k of [-2, -1, 1, 2]) { const x = X(k * sd); if (x < m.l || x > W - m.r) continue; sv('line', { x1: x, x2: x, y1: m.t, y2: H - m.b, style: 'stroke:var(--rule-2);stroke-dasharray:2 3' }, svg); const t = sv('text', { x, y: H - 6, 'text-anchor': 'middle' }, svg); t.textContent = (k > 0 ? '+' : MINUS) + Math.abs(k) + 'σ'; }
+  sv('line', { x1: X(0), x2: X(0), y1: H - m.b, y2: H - m.b + 3, style: 'stroke:var(--rule-2)' }, svg);
+  const t0 = sv('text', { x: X(0), y: H - 6, 'text-anchor': 'middle' }, svg); t0.textContent = '0';
+  sv('line', { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, style: 'stroke:var(--rule-2)' }, svg);
+  const xt = X(today), col = today < 0 ? 'var(--fall)' : 'var(--rise)';
+  sv('line', { x1: xt, x2: xt, y1: m.t - 2, y2: H - m.b, style: 'stroke:' + col + ';stroke-width:2.5;stroke-linecap:round' }, svg);
+  const tt = sv('text', { x: xt, y: m.t - 6, 'text-anchor': xt > W * .75 ? 'end' : xt < W * .25 ? 'start' : 'middle', style: 'fill:var(--ink);font-weight:600' }, svg); tt.textContent = 'Today ' + fmtV(today);
+}
 
-  // delivery board
-  const H0 = 6, H1 = 26, pct = h => ((Math.min(Math.max(h, H0), H1) - H0) / (H1 - H0) * 100).toFixed(2) + "%";
-  const board = el("div", { class: "board play" });
-  board.append(el("div", { class: "board-head" },
-    el("div", {}, el("h3", { class: "block" }, "Deliveries"),
-      el("p", { class: "block-sub" }, "First file per feed, Stockholm time. Feeds after midnight belong to the same business day.")),
-    el("div", { class: "legend-inline", "aria-hidden": "true" },
-      el("span", {}, el("i", { class: "key-band" }), "Usual window, 10th to 90th percentile"),
-      el("span", {}, el("i", { class: "key-mid" }), "Median"),
-      el("span", {}, el("i", { class: "key-dot" }), "Today"))));
-  const ticks = el("div", { class: "ticks" });
-  for (let h = H0; h <= H1; h += 2) ticks.append(el("span", { style: "left:" + pct(h) }, hhmm(h)));
-  const rows = el("ol", { class: "rows" });
-  rows.append(el("li", { class: "axis", "aria-hidden": "true" }, el("span"), ticks, el("span")));
+// ---------- dialog ----------
+const dlg = $q('#dlg');
+let dlgState = null;
+$q('#dlg-x').addEventListener('click', () => dlg.close());
+dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
+function rangeSeg(cur, on) {
+  const s = el('span', { class: 'seg', role: 'group', 'aria-label': 'History range' });
+  for (const [k, l] of [[365, '1Y'], [99999, '5Y']]) { const b = el('button', { type: 'button', 'aria-pressed': String(cur === k) }, l); b.onclick = () => on(k); s.append(b); }
+  return s;
+}
+function openDlg(title, sub, build) {
+  $q('#dlg-t').textContent = title; $q('#dlg-s').textContent = sub;
+  dlg.showModal();
+  dlgState = build; build();
+}
+function openCell(c) {
+  if (c.stale) return openStale(c);
+  const s = series(c.hist.id, c.hist.s);
+  const f = c.factor || 1;
+  const ys = s.y.map(v => v * f);
+  const mv = []; for (let i = 1; i < s.y.length; i++) mv.push(c.mode === 'pct' ? (s.y[i] / s.y[i - 1] - 1) * 100 : (s.y[i] - s.y[i - 1]) * (c.unit === 'bp' && c.levelUnit !== 'bp' ? 100 : 1));
+  const past = mv.slice(-251, -1);
+  let range = 365;
+  const sub = c.desk + ' · value date ' + fmtDate(c.date) + ', move since ' + fmtDate(c.prev) + (c.gap > 1 ? ' (market closed in between)' : '');
+  openDlg(c.name, sub, () => {
+    const b = $q('#dlg-b'); b.innerHTML = '';
+    const fl = c.flag && DATA.flags[c.key] ? '<p class="cap" style="margin:0 0 10px"><span class="flag" style="margin:0 6px 0 0">' + c.flag + '</span>' + esc(DATA.flags[c.key].detail) + '</p>' : '';
+    b.insertAdjacentHTML('beforeend', fl + '<div class="facts"><div>Latest<b>' + fmtLevel(c, c.value) + '</b></div><div>Today\'s move<b>' + fmtMove(c) + '</b></div><div>In σ<b>' + sgn(c.z, 2) + 'σ</b></div><div>1σ, past year<b>' + (c.unit === '%' ? c.sd.toFixed(2) + '%' : c.unit === 'bp' ? c.sd.toFixed(1) + ' bp' : c.sd.toFixed(c.unit === 'pts' ? 3 : 2)) + '</b></div><div>Reading<b style="font-weight:500">' + words(c.z) + '</b></div></div>');
+    const h1 = el('h3', {}, 'History'); h1.append(rangeSeg(range, k => { range = k; dlgState(); })); b.append(h1);
+    const c1 = el('div'); b.append(c1);
+    lineChart(c1, { series: [{ name: c.short, x: s.x, y: ys, color: 'var(--s1)', shape: s.shape }], xType: 'time', xmin: range < 9999 ? ASOF - range : null, height: 200, fmt: v => fmtLevel(c, v), label: c.name + ' history' });
+    b.append(el('h3', {}, 'Today\'s move against the past year\'s daily moves'));
+    const c2 = el('div'); b.append(c2);
+    histChart(c2, past, mv[mv.length - 1], c.sd, v => (c.unit === '%' ? sgn(v, 2) + '%' : c.unit === 'bp' ? sgn(v, 1) + ' bp' : sgn(v, 2)), 'Distribution of daily moves');
+    b.append(el('p', { class: 'cap', style: 'margin-top:6px' }, 'Grey bars count the past 250 daily moves; σ is their root-mean-square size.'));
+  });
+}
+function openCheck(c) {
+  const s = series(c.hist.id, c.hist.s);
+  let range = 365;
+  openDlg(c.name, 'FX sanity check · a level compared with its past year, not a daily move', () => {
+    const b = $q('#dlg-b'); b.innerHTML = '';
+    b.insertAdjacentHTML('beforeend', '<div class="facts"><div>Today<b>' + num(c.value, 1) + ' ' + c.unit + '</b></div><div>Past-year 5–95% range<b>' + num(c.p5, 1) + ' to ' + num(c.p95, 1) + '</b></div><div>Larger in size than<b>' + c.absPct + '% of days</b></div><div>Reading<b style="font-weight:500">' + (c.absPct >= 90 ? 'high, worth a look' : 'usual') + '</b></div></div>');
+    const h1 = el('h3', {}, 'History'); h1.append(rangeSeg(range, k => { range = k; dlgState(); })); b.append(h1);
+    const c1 = el('div'); b.append(c1);
+    lineChart(c1, { series: [{ name: c.short, x: s.x, y: s.y, color: 'var(--s1)' }], xType: 'time', xmin: range < 9999 ? ASOF - range : null, height: 220, fmt: v => num(v, 1) + ' ' + c.unit, hlines: [{ y: c.p5, label: '5th pct' }, { y: c.p95, label: '95th pct' }], thin: true, label: c.name });
+    b.append(el('p', { class: 'cap', style: 'margin-top:6px' }, esc(DATA.charts[c.hist.id].sub)));
+  });
+}
+function openStale(c) {
+  const rows = DATA.issues30.filter(i => i[2] === 'vol');
+  openDlg(c.name + ': stale print', 'Vol · ' + fmtDate(c.date) + ' · volfeed equity vol surface', () => {
+    const b = $q('#dlg-b');
+    b.innerHTML = '<div class="facts"><div>Printed<b>' + num(c.value, 2) + '</b></div><div>Change<b>' + fmtMove(c) + '</b></div><div>Stale vol prints, 30 days<b>' + staleVol + '</b></div></div><p class="cap">' + esc(DATA.flags[c.key].detail) + '</p><h3>Vol issues in the last 30 days</h3>' + issueTable(rows);
+  });
+}
+function issueTable(rows) {
+  return '<table class="issues"><thead><tr><th>Value date</th><th>Kind</th><th>Series</th><th class="hide-s">Detail</th></tr></thead><tbody>' + rows.map(i => '<tr><td class="num">' + fmtDay(dOf(i[0]), false) + '</td><td>' + esc(i[3]) + '</td><td>' + esc(i[4].length > 28 ? i[4].slice(0, 26) + '…' : i[4]) + '</td><td class="m hide-s">' + esc(i[5]) + '</td></tr>').join('') + '</tbody></table>';
+}
+
+// ---------- feed arrivals ----------
+const SRC = { nasdaqnordic: 'Nasdaq', ustreasury: 'US Treasury', swedbankers: 'SwedBankers', rateslink: 'Rateslink', bondfeed: 'Bondfeed', volfeed: 'Volfeed', fxfeed: 'FXfeed', riksbank: 'Riksbank', nyfed: 'NY Fed', ecb: 'ECB', emmi: 'EMMI', stoxx: 'Stoxx', spdji: 'S&P DJI', cboe: 'Cboe', cme: 'CME', eurex: 'Eurex' };
+const DS = { derivatives_settlement: 'settlement', par_yield_curve: 'par curve', equity_vol_surface: 'vol surface', implied_dividends: 'implied divs', index_dividends: 'dividends', aaa_yield_curve: 'AAA curve', fed_funds_target: 'FF target', govt_bond_prices: 'bond prices', bond_reference: 'bond ref.', daily_settlement: 'settlement', eod_settlement: 'settlement', spx_settlement: 'SPX settle', spot_snapshot: 'spot', fx_reference: 'FX fix', policy_rates: 'policy rate', policy_rate: 'policy rate', govt_yields: 'govt yields', ibor_swaps: 'IBOR swaps', ois_swaps: 'OIS swaps', index_close: 'close', estr: '€STR', sofr: 'SOFR', swestr: 'SWESTR', stibor: 'STIBOR', euribor: 'EURIBOR' };
+const shortFeed = tag => { const [s, d] = tag.split('/'); return (SRC[s] || s) + ' ' + (DS[d] || d.replace(/_/g, ' ')); };
+const hh = h => { const H = Math.floor(h), M = Math.round((h - H) * 60); const hh2 = H % 24; return String(hh2).padStart(2, '0') + ':' + String(M).padStart(2, '0') + (H >= 24 ? ' +1' : ''); };
+function arrivals() {
+  const host = $q('#arr'); host.innerHTML = ''; host.classList.add('chart');
+  const A = [...DATA.arrivals].sort((a, b) => a.p50_h - b.p50_h);
+  const W = Math.max(300, host.clientWidth), rh = 15, H0 = 4 + 22 + A.length * rh;
+  const probe = sv('svg', { width: 10, height: 10, style: 'position:absolute;visibility:hidden' }); host.append(probe); const pt = sv('text', {}, probe); let lw = 0; for (const a of A) { pt.textContent = shortFeed(a.tag); lw = Math.max(lw, pt.getComputedTextLength()); } probe.remove();
+  const m = { l: Math.ceil(lw) + 12, r: 14, t: 4, b: 22 }, H = H0;
+  const x0 = 7, x1 = 25.5, X = h => m.l + (h - x0) / (x1 - x0) * (W - m.l - m.r);
+  const svg = sv('svg', { viewBox: '0 0 ' + W + ' ' + H, height: H, role: 'img', 'aria-label': 'Feed arrival times today against their usual window' }); host.append(svg);
+  const step = W < 500 ? 4 : 2;
+  for (let h = 8; h <= 25; h += step) { sv('line', { x1: X(h), x2: X(h), y1: m.t, y2: H - m.b, style: 'stroke:var(--rule)' }, svg); const t = sv('text', { x: X(h), y: H - 6, 'text-anchor': 'middle' }, svg); t.textContent = String(h % 24).padStart(2, '0') + ':00'; }
   A.forEach((a, i) => {
-    const track = el("div", { class: "track", "aria-hidden": "true" });
-    for (let h = H0 + 2; h < H1; h += 2) track.append(el("i", { class: "grid", style: "left:" + pct(h) }));
-    track.append(el("i", { class: "win", style: "left:" + pct(a.p10_h) + ";width:calc(" + pct(a.p90_h) + " - " + pct(a.p10_h) + ")" }));
-    track.append(el("i", { class: "mid", style: "left:" + pct(a.p50_h) }));
-    if (a.today_h != null) track.append(el("i", { class: "dot", style: "left:" + pct(a.today_h) + ";--i:" + i }));
-    const st = a.status === "on time" ? badge("good", "On time") : a.status === "late" ? badge("warn", "Late") : a.status === "missing" ? badge("bad", "Missing") : badge("idle", "Not due");
-    const [src, ...rest] = a.label.split(" ");
-    rows.append(el("li", { class: "row", "data-status": a.status, style: "--i:" + i,
-      "aria-label": a.label + ": " + (a.today_h != null ? "arrived " + hhmm(a.today_h) : "no file") + ", usual window " + hhmm(a.p10_h) + " to " + hhmm(a.p90_h) + ", " + a.status },
-      el("span", { class: "name", title: a.tag }, rest.join(" "), " ", el("small", {}, src)), track,
-      el("span", { class: "status", style: "--i:" + i }, el("span", { class: "t muted" }, a.today_h != null ? hhmm(a.today_h) : ""), st)));
+    const y = m.t + i * rh + rh / 2;
+    const t = sv('text', { x: m.l - 8, y: y + 3.5, 'text-anchor': 'end' }, svg); t.textContent = shortFeed(a.tag);
+    sv('rect', { x: X(a.p10_h), y: y - 3.5, width: Math.max(3, X(a.p90_h) - X(a.p10_h)), height: 7, rx: 3.5, style: 'fill:var(--band)' }, svg);
+    const late = a.status !== 'on time';
+    sv('circle', { cx: X(a.today_h), cy: y, r: 4, style: 'fill:' + (late ? 'var(--crit)' : 'var(--ink)') + ';stroke:var(--surface);stroke-width:2' }, svg);
   });
-  board.append(rows);
-  v.append(board);
-
-  // past week issues
-  const body = lastWeek.slice(0, 40).map(i => el("tr", {}, el("td", { class: "num" }, shortDate(i[0])), el("td", {}, i[1].replace("/", " ")),
-    el("td", {}, i[3]), el("td", { class: "trunc", title: i[4] }, i[4]), el("td", { class: "wrap" }, i[5])));
-  v.append(tableWrap("Issues in the past week", lastWeek.length ? "Newest first. The full log is under Data quality." : "No issues logged in the past week.",
-    [{ t: "Value date" }, { t: "Dataset" }, { t: "Kind" }, { t: "Series" }, { t: "What happened" }], body));
-
-  // inventory
-  const inv = DATA.inventory.slice().sort((a, b) => a.section.localeCompare(b.section) || a.tag.localeCompare(b.tag));
-  const num = (v, cls = "") => el("td", { class: "r " + cls + (v === 0 ? " zero" : "") }, fmtN(v, 0));
-  const ib = inv.map(r => el("tr", {},
-    el("th", { scope: "row" }, r.source + " ", el("span", { class: "muted" }, r.dataset.replaceAll("_", " "))),
-    el("td", {}, SECTIONS.find(s => s.id === r.section).title), el("td", {}, r.calendar), el("td", { class: "num" }, r.publish + (r.lag ? ", T+" + r.lag : "")),
-    el("td", { class: "num" }, r.first), num(r.records),
-    num(r.missing), num(r.corrections), num(r.outliers), num(r.stale), num(r.holiday)));
-  v.append(el("div", { class: "deferred" }, tableWrap("What is in the raw layer", "One row per vendor dataset, counted over its whole history. Publication time is in the vendor's local zone.",
-    [{ t: "Dataset" }, { t: "Section" }, { t: "Calendar" }, { t: "Publishes" }, { t: "Since" }, { t: "Records", r: 1 },
-     { t: "Missing", r: 1 }, { t: "Corrected", r: 1 }, { t: "Outliers", r: 1 }, { t: "Stale", r: 1 }, { t: "Holidays", r: 1 }], ib, { short: true })));
-  v.append(el("p", { class: "foot" }, "All data on this page is synthetic, written by scripts/generate_market_data.py as if delivered by vendors, quirks included. The monitor reads data/raw only and never the generator's truth files."));
-  // play the landing animation once
-  setTimeout(() => board.classList.remove("play"), 3000);
-  return v;
-};
-
-function marketView(id, extra) {
-  const sec = SECTIONS.find(s => s.id === id), data = DATA.sections[id];
-  const v = view(id);
-  const h = head(sec); h.querySelector("h2").id = "h-" + id;
-  v.append(h);
-  if (extra && extra.before) v.append(extra.before);
-  if (data.snapshot.length && !(extra && extra.before)) v.append(snapshot(data.snapshot));
-  const ctr = el("div", { class: "controls" });
-  if (data.charts.some(c => c.kind === "time")) ctr.append(rangeControl(id));
-  if (extra && extra.controls) ctr.append(...extra.controls);
-  if (ctr.childElementCount) v.append(ctr);
-  v.append(chartGrid(data.charts, id));
-  return v;
+  const tip = el('div', { class: 'tip' }); host.append(tip);
+  const ov = sv('rect', { x: 0, y: m.t, width: W, height: H - m.t - m.b, fill: 'transparent' }, svg);
+  const hl = sv('rect', { x: 0, width: W, height: rh, style: 'fill:var(--ink);opacity:0;pointer-events:none' }, svg); svg.insertBefore(hl, svg.firstChild);
+  ov.addEventListener('pointermove', e => {
+    const r = svg.getBoundingClientRect(), py = (e.clientY - r.top) * H / r.height, i = Math.floor((py - m.t) / rh), a = A[i]; if (!a) return;
+    hl.setAttribute('y', m.t + i * rh); hl.style.opacity = .05;
+    tip.innerHTML = '<b>' + esc(a.label) + '</b><div>' + (a.status === 'on time' ? '✓ on time' : a.status) + ', first file ' + hh(a.today_h) + '</div><div>Usual ' + hh(a.p10_h) + '–' + hh(a.p90_h) + ' · publishes ' + a.publish + '</div>';
+    tip.style.display = 'block'; tip.style.left = Math.min(host.clientWidth - tip.offsetWidth, Math.max(0, X(a.today_h) * host.clientWidth / W + 12)) + 'px'; tip.style.top = (m.t + i * rh + 16) * r.height / H + 'px';
+  });
+  ov.addEventListener('pointerleave', () => { tip.style.display = 'none'; hl.style.opacity = 0; });
 }
-BUILD.rates = () => marketView("rates");
-BUILD.equity = () => marketView("equity");
-BUILD.fx = () => marketView("fx");
-BUILD.bonds = () => {
-  const rows = DATA.sections.bonds.snapshot.map(b => el("tr", {},
-    el("th", { scope: "row" }, b.bond), el("td", {}, b.ccy), el("td", { class: "r" }, fmtN(b.coupon, 3)),
-    el("td", { class: "num" }, b.issue), el("td", { class: "num" }, b.maturity),
-    b.live ? el("td", { class: "r" }, fmtN(b.clean, 3)) : el("td", {}, badge("idle", "Matured")),
-    el("td", { class: "r" + (b.chg === 0 ? " zero" : "") }, b.live ? fmtS(b.chg, 3) : ""),
-    el("td", { class: "r" }, b.live ? fmtN(b.accrued, 4) : ""), el("td", { class: "r" }, b.live ? fmtN(b.ytm, 3) + "%" : "")));
-  return marketView("bonds", { before: tableWrap("Bond monitor", "Latest clean price per 100 nominal and the yield solved from it.",
-    [{ t: "Bond" }, { t: "Currency" }, { t: "Coupon", r: 1 }, { t: "Issued" }, { t: "Matures" }, { t: "Clean price", r: 1 }, { t: "1 day", r: 1 }, { t: "Accrued", r: 1 }, { t: "Yield", r: 1 }], rows, { short: true }) });
-};
-BUILD.vol = () => {
-  let idx = "SX5E";
-  const apply = () => {
-    for (const f of document.querySelectorAll("#view-vol .fig")) f.hidden = f.dataset.group !== idx;
-    restale("vol");
-  };
-  const v = marketView("vol", { controls: [seg("vol-index", "Index", [["Euro Stoxx 50", "SX5E"], ["S&P 500", "SPX"], ["OMXS30", "OMXS30"]], idx, x => { idx = x; apply(); })] });
-  for (const f of v.querySelectorAll(".fig")) f.hidden = f.dataset.group !== idx;
-  return v;
-};
-BUILD.quality = () => {
-  const v = marketView("quality");
-  const kinds = KIND_ORDER, secs = SECTIONS.filter(s => s.id !== "check" && s.id !== "quality");
-  const sel = (label, opts) => { const s = el("select", {}, el("option", { value: "" }, "All"), opts.map(([t, val]) => el("option", { value: val }, t))); return [el("label", {}, label, s), s]; };
-  const [lk, sk] = sel("Kind", kinds.map(k => [k, k]));
-  const [ls, ss] = sel("Section", secs.map(s => [s.title, s.id]));
-  const q = el("input", { type: "search", placeholder: "Ticker, dataset or text", "aria-label": "Search the issue log" });
-  const lq = el("label", {}, "Search", q);
-  const count = el("p", { class: "block-sub", "aria-live": "polite" });
-  const tbody = el("tbody");
-  const more = el("button", { type: "button", class: "more-btn" }, "Show 200 more");
-  let shown = 200, filtered = [];
-  const rowOf = i => el("tr", {}, el("td", { class: "num" }, i[0]), el("td", {}, i[1].replace("/", " ")), el("td", {}, i[3]), el("td", { class: "trunc", title: i[4] }, i[4]), el("td", { class: "wrap" }, i[5]));
-  const refresh = () => {
-    const k = sk.value, s = ss.value, t = q.value.trim().toLowerCase();
-    filtered = DATA.issues.filter(i => (!k || i[3] === k) && (!s || i[2] === s) && (!t || (i[1] + " " + i[4] + " " + i[5]).toLowerCase().includes(t)));
-    tbody.replaceChildren(...filtered.slice(0, shown).map(rowOf));
-    count.textContent = "Showing " + Math.min(shown, filtered.length).toLocaleString("en-GB") + " of " + filtered.length.toLocaleString("en-GB") + " issues";
-    more.hidden = shown >= filtered.length;
-  };
-  for (const c of [sk, ss]) c.addEventListener("change", () => { shown = 200; refresh(); });
-  q.addEventListener("input", () => { shown = 200; refresh(); });
-  more.addEventListener("click", () => { shown += 200; refresh(); });
-  const t = el("table", {}, el("caption", { id: "cap-log" }, "Issue log"),
-    el("thead", {}, el("tr", {}, ["Value date", "Dataset", "Kind", "Series", "What happened"].map(h => el("th", { scope: "col" }, h)))), tbody);
-  v.append(el("div", { class: "deferred" }, el("div", { class: "filters" }, lk, ls, lq), count,
-    el("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-labelledby": "cap-log", style: "margin-top:.75rem" }, t), more));
-  refresh();
-  return v;
-};
 
-buildNav();
-show(location.hash.slice(1) || new URLSearchParams(location.search).get("tab") || "check");
+// ---------- issues ----------
+const KINDS = ['Stale print', 'Holiday republication', 'Late correction', 'Missing delivery', 'Suspected outlier'];
+function issuesChart() {
+  const host = $q('#iss'); host.innerHTML = ''; host.classList.add('chart');
+  const secs = Object.entries(DATA.recent).sort((a, b) => b[1] - a[1]).map(([s]) => s);
+  const SEC = { vol: 'Vol', rates: 'Rates', equity: 'Equities', bonds: 'Bonds', fx: 'FX' };
+  const present = KINDS.filter(k => DATA.issues30.some(i => i[3] === k));
+  const l = el('div', { class: 'lgd' }); l.innerHTML = present.map((k, j) => '<span><i class="box" style="background:' + SLOT[j] + '"></i>' + k + '</span>').join(''); host.append(l);
+  const W = Math.max(260, host.clientWidth), rh = 26, m = { l: 70, r: 34, t: 2, b: 4 }, H = m.t + m.b + secs.length * rh;
+  const max = Math.max(...secs.map(s => DATA.recent[s])), X = v => v / max * (W - m.l - m.r);
+  const svg = sv('svg', { viewBox: '0 0 ' + W + ' ' + H, height: H, role: 'img', 'aria-label': 'Issues in the last 30 days by section and kind' }); host.append(svg);
+  const tip = el('div', { class: 'tip' }); host.append(tip);
+  secs.forEach((s, i) => {
+    const y = m.t + i * rh + 5, h = 16;
+    const t = sv('text', { x: m.l - 8, y: y + 12, 'text-anchor': 'end', style: 'fill:var(--ink)' }, svg); t.textContent = SEC[s] || s;
+    let x = m.l;
+    present.forEach((k, j) => {
+      const n = DATA.issues30.filter(r => r[2] === s && r[3] === k).length; if (!n) return;
+      const w = X(n);
+      const r = sv('rect', { x: x, y, width: Math.max(1, w - 2), height: h, rx: 2, style: 'fill:' + SLOT[j] }, svg);
+      r.addEventListener('pointerenter', () => { tip.innerHTML = '<b>' + (SEC[s] || s) + '</b><div>' + k + ': ' + n + '</div>'; tip.style.display = 'block'; tip.style.left = Math.min(host.clientWidth - 150, (x + w / 2) * host.clientWidth / W) + 'px'; tip.style.top = (l.offsetHeight + y + 20) + 'px'; });
+      r.addEventListener('pointerleave', () => tip.style.display = 'none');
+      x += w;
+    });
+    const v = sv('text', { x: x + 4, y: y + 12, style: 'fill:var(--ink);font-weight:600' }, svg); v.textContent = DATA.recent[s];
+  });
+}
+
+// ---------- detail tabs ----------
+let RANGE = 365;
+const cs = (id, opts = {}) => ({ id, ...opts });
+const TABS = {
+  rates: { label: 'Rates', table: ratesTable, charts: [cs('pol-SEK'), cs('pol-EUR'), cs('pol-USD'), cs('govt10'), cs('govt', { logx: true }), cs('slope'), cs('basis'), cs('ois-SEK'), cs('ois-EUR'), cs('ois-USD')] },
+  bonds: { label: 'Bonds', table: bondsTable, charts: [] },
+  equity: { label: 'Equities', table: () => snapTable(DATA.snap.equity), charts: [cs('eq-level'), cs('eq-dd'), cs('eq-corr'), cs('ivrv-SX5E'), cs('ivrv-SPX'), cs('ivrv-OMXS30'), cs('idiv-SX5E'), cs('idiv-SPX'), cs('idiv-OMXS30')] },
+  vol: { label: 'Vol', table: null, charts: ['SX5E', 'SPX', 'OMXS30'].flatMap(g => [{ head: g }, cs('term-' + g), cs('smile-' + g, { xUnit: '%' }), cs('atmh-' + g), cs('skew-' + g)]) },
+  fx: { label: 'FX', table: () => snapTable(DATA.snap.fx), charts: [cs('fx-EURSEK'), cs('fx-EURUSD'), cs('fx-USDSEK'), cs('fx-rv'), cs('fx-tri'), cs('fx-ecb')] },
+  dq: { label: 'Data quality', table: dqTable, charts: [] },
+};
+function chg(v, kind) { if (v == null) return '–'; return kind === 'rate' ? sgn(v, 1) : kind === 'vol' ? sgn(v, 2) : sgn(v, 2) + '%'; }
+function snapTable(rows) {
+  const unit = k => k === 'rate' ? 'bp' : k === 'vol' ? 'pts' : '%';
+  return '<table><thead><tr><th>Market</th><th class="n">Latest</th><th class="n">1 day</th><th class="n">1 week</th><th class="n hide-s">1 month</th><th class="hide-s">Value date</th><th class="hide-s">Source</th></tr></thead><tbody>' +
+    rows.map(r => '<tr><td>' + esc(r.label) + (r.behind ? '<span class="flag">' + r.behind + ' day behind</span>' : '') + '</td><td class="n">' + (r.kind === 'rate' ? num(r.value, 3) + '%' : r.kind === 'fx' ? num(r.value, 4) : num(r.value, 2)) + '</td>' +
+      r.chg.map((v, i) => '<td class="n' + (i === 2 ? ' hide-s' : '') + '">' + chg(v, r.kind) + (r.kind === 'rate' ? ' bp' : r.kind === 'vol' ? ' pt' : '') + '</td>').join('') + '<td class="m hide-s">' + fmtDay(dOf(r.date), false) + '</td><td class="m hide-s">' + esc(r.source) + '</td></tr>').join('') + '</tbody></table>';
+}
+function ratesTable() { return snapTable(DATA.snap.rates); }
+function bondsTable() {
+  return '<table><thead><tr><th>Bond</th><th class="n hide-s">Coupon</th><th class="n">Maturity</th><th class="n">Clean</th><th class="n">1 day</th><th class="n">Yield</th><th>Past year</th></tr></thead><tbody>' +
+    DATA.snap.bonds.map(b => '<tr><td>' + esc(b.bond) + '</td><td class="n hide-s">' + b.coupon.toFixed(2) + '%</td><td class="n">' + MON[+b.maturity.slice(5, 7) - 1] + ' ' + b.maturity.slice(0, 4) + '</td><td class="n">' + num(b.clean, 3) + '</td><td class="n">' + sgn(b.chg, 3) + '</td><td class="n">' + num(b.ytm, 3) + '%</td><td class="spark" data-bond="' + esc(b.bond) + '" data-ccy="' + b.ccy + '" style="width:30%"></td></tr>').join('') + '</tbody></table>';
+}
+function dqTable() {
+  return '<div class="sec-h"><h2>Issues in the last 30 days</h2><p class="cap">Newest first.</p></div>' + issueTable(DATA.issues30) +
+    '<div class="sec-h" style="margin-top:18px"><h2>Datasets</h2><p class="cap">Five years of vendor files per dataset, with issues logged over the whole history.</p></div>' +
+    '<table><thead><tr><th>Dataset</th><th class="n hide-s">Records</th><th class="hide-s">First</th><th>Last</th><th class="n">Missing</th><th class="n hide-s">Corrections</th><th class="n hide-s">Outliers</th><th class="n">Stale</th><th class="n hide-s">Holiday</th></tr></thead><tbody>' +
+    DATA.inventory.map(r => '<tr><td>' + esc(shortFeed(r.tag)) + '</td><td class="n hide-s">' + r.records.toLocaleString('en-GB') + '</td><td class="m hide-s">' + r.first + '</td><td class="m">' + fmtDay(dOf(r.last), false) + '</td><td class="n">' + r.missing + '</td><td class="n hide-s">' + r.corrections + '</td><td class="n hide-s">' + r.outliers + '</td><td class="n">' + r.stale + '</td><td class="n hide-s">' + r.holiday + '</td></tr>').join('') + '</tbody></table>';
+}
+function sparks(panel) {
+  for (const td of panel.querySelectorAll('td.spark')) {
+    const s = series('bonds-' + td.dataset.ccy, td.dataset.bond); td.innerHTML = '';
+    const d = el('div'); td.append(d);
+    lineChart(d, { series: [{ name: td.dataset.bond, x: s.x, y: s.y, color: 'var(--s1)' }], xType: 'time', xmin: ASOF - 365, height: 54, thin: true, fmt: v => num(v, 3), label: td.dataset.bond + ' clean price, past year' });
+    d.querySelector('svg').querySelectorAll('text').forEach(t => t.remove());
+  }
+}
+function renderTab(key) {
+  const T = TABS[key], p = $q('#tp-' + key);
+  p.innerHTML = '';
+  if (T.table) p.append(el('div', { class: 'tbl-wrap' }, T.table()));
+  if (T.charts.length) {
+    const g = el('div', { class: 'charts' }); p.append(g);
+    for (const c of T.charts) {
+      if (c.head) { g.append(el('div', { class: 'grp-h' }, c.head)); continue; }
+      const ch = DATA.charts[c.id]; if (!ch) continue;
+      const box = el('div', { class: 'ch' });
+      box.innerHTML = '<h3>' + esc(ch.title) + (ch.unit ? ' <span style="font-weight:400;color:var(--ink-2)">(' + esc(ch.unit.trim()) + ')</span>' : '') + '</h3><p class="cap">' + esc(ch.sub || '') + '</p>';
+      const host = el('div'); box.append(host); g.append(box);
+      const isNum = ch.kind === 'curve' && typeof ch.series[0].x[0] === 'number';
+      lineChart(host, { series: ch.series.map(s => ({ name: s.name, x: s.x, y: s.y, color: SLOT[s.slot % 5], dash: s.dash, shape: s.shape, text: s.text })), xType: ch.kind === 'time' ? 'time' : isNum ? 'num' : 'cat', xmin: ch.kind === 'time' && RANGE < 9999 ? ASOF - RANGE : null, logx: c.logx, xUnit: c.xUnit, height: 180, fmt: v => num(v, Math.abs(v) >= 100 ? 1 : 2) + (ch.unit === '%' ? '%' : ch.unit ? ' ' + ch.unit : ''), label: ch.title });
+    }
+  }
+  sparks(p);
+}
+let current = 'rates';
+{
+  const tabs = $q('#tabs'), panels = $q('#panels');
+  Object.entries(TABS).forEach(([k, T]) => {
+    const b = el('button', { type: 'button', class: 'tab', role: 'tab', id: 'tab-' + k, 'aria-controls': 'tp-' + k, 'aria-selected': String(k === current), tabindex: k === current ? '0' : '-1' }, T.label);
+    b.onclick = () => select(k);
+    b.onkeydown = e => { const ks = Object.keys(TABS), i = ks.indexOf(k); if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { const n = ks[(i + (e.key === 'ArrowRight' ? 1 : ks.length - 1)) % ks.length]; select(n); $q('#tab-' + n).focus(); } };
+    tabs.insertBefore(b, $q('#rng'));
+    panels.append(el('div', { class: 'tabpanel', role: 'tabpanel', id: 'tp-' + k, 'aria-labelledby': 'tab-' + k, hidden: k === current ? null : '' }));
+  });
+  for (const b of $q('#rng').querySelectorAll('button')) b.onclick = () => { RANGE = +b.dataset.r; $q('#rng').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b))); renderTab(current); };
+}
+function select(k) {
+  current = k;
+  for (const b of document.querySelectorAll('.tab')) { const on = b.id === 'tab-' + k; b.setAttribute('aria-selected', String(on)); b.tabIndex = on ? 0 : -1; }
+  for (const p of document.querySelectorAll('.tabpanel')) p.hidden = p.id !== 'tp-' + k;
+  renderTab(k);
+}
+function renderAll() { arrivals(); issuesChart(); renderTab(current); if (dlg.open && dlgState) dlgState(); }
+renderAll();
+let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(renderAll, 150); });
+$q('#arr-cap').textContent = (onTime === nArr ? 'All ' + nArr + ' feeds arrived on time.' : onTime + ' of ' + nArr + ' feeds on time.') + ' Dot: today\'s first file; grey bar: the usual window (10th to 90th percentile), Stockholm time.';
+$q('#iss-h').textContent = recentN + ' issues in the last 30 days';
+{
+  const miss = DATA.issues30.filter(i => i[3] === 'Missing delivery');
+  const n = ['No', 'One', 'Two', 'Three', 'Four'][miss.length] || String(miss.length);
+  $q('#iss-cap').textContent = (staleVol ? staleVol + ' are stale vol prints, each a single surface point. ' : '') +
+    n + ' missing deliver' + (miss.length === 1 ? 'y' : 'ies') + (miss.length ? ', ' + miss.slice(0, 3).map(i => shortFeed(i[1]) + ' on ' + fmtDay(dOf(i[0]), false)).join('; ') : '') + '.';
+}
+$q('#iss-list').innerHTML = issueTable(DATA.issues30.slice(0, 6));
+
+
+(() => {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  const apply = v => { meta.content = v || "light"; };
+  document.getElementById("theme").addEventListener("click", () => {
+    const next = meta.content === "dark" ? null : "dark";   // only dark is stored
+    try { next ? localStorage.setItem("color-scheme", next) : localStorage.removeItem("color-scheme"); } catch (e) {}
+    apply(next);
+  });
+  addEventListener("storage", e => { if (e.key === "color-scheme") apply(e.newValue); });
+})();

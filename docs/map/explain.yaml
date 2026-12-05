@@ -1,0 +1,85 @@
+# Explain: daily Level 1 accounting decomposition and Carino multi-period linking. OWNER: explain writer.
+outputs:
+  - id: explain-l1
+    title: Level 1 accounting decomposition
+    gist: Model-free split of daily NAV return into Price, FX, Carry, Settle, Flow, and Other, closing to < 1e-10 on every day.
+    inputs: [nav]
+    stored: [data/derived/explain_l1.parquet]
+    derivation:
+      from:
+        - id: nav
+          gives: "Per-position local values $V_{i,t}$, FX rates $\\mathrm{FX}_{c(i),t}$, and total portfolio $\\mathrm{NAV}_t = \\sum_i q_{i,t} V_{i,t} \\mathrm{FX}_{c(i),t}$ on consecutive business days."
+      steps:
+        - phase: "I. Value positions and portfolio NAV"
+          why: "The Level 1 decomposition reconciles the daily change in portfolio $\\mathrm{NAV}_t$, so each position's native-currency value $V_{i,t}$ and SEK mark must first be computed on consecutive days."
+          output: nav
+          include: [1, 2, 3]
+        - phase: "II. Split clean/accrued terms and decompose daily return"
+          why: "Separating accrued interest from clean market value isolates coupon and overnight carry from price moves, while evaluating price at the end-of-day FX rate eliminates any FX-price cross term in $\\Delta \\mathrm{MV}_i / \\mathrm{NAV}_{t-1}$."
+          output: explain-l1
+          include: [1, 2]
+    steps:
+      - title: Clean and accrued terms per position
+        in: The book, market, and path state on a day.
+        out: Position table with clean market value, accrued interest, FX rate, nav_share, and bench_local.
+        text: |
+          Each position is valued by [[o:nav]] and split into clean market value and accrued interest (ACT/ACT ICMA for bonds, zero for other types).
+        code:
+          - fn: randr.explain.l1.position_terms
+        uses: [randr.pricing.book.value, randr.curves.bonds.bond_cashflows]
+      - title: CaseStudy daily decomposition and cash-account pairing
+        in: Consecutive days' position terms, spot prices, rate fixings, and native settlements.
+        out: Daily per-position contributions (price, fx, carry, settle, flow, other) and exact SEK P&L.
+        text: |
+          Price is evaluated at the new FX rate so no FX/price cross term remains; foreign-currency cash balances revalue with FX and accrue overnight interest in Carry; settlements and index trades net to zero across the book against CASH accounts.
+        math: |
+          \Delta \mathrm{MV}_i / \mathrm{NAV}_{t-1} = \mathrm{Price}_i + \mathrm{FX}_i + \mathrm{Carry}_i + \mathrm{Settle}_i + \mathrm{Flow}_i + \mathrm{Other}_i
+        code:
+          - fn: randr.explain.l1.decompose_from_terms
+            from: fx_contrib = loc0
+            to: contrib_c = price_c
+          - fn: randr.explain.l1.decompose_day
+        uses: [randr.book.state.position_flows]
+      - title: Full-window Level 1 run and reconciliation check
+        in: All business days in the ~250-day window.
+        out: Stored explain_l1 table asserted to reconcile below 1e-10 on every day.
+        text: |
+          Position terms are evaluated across the window in parallel and decomposed across consecutive days, asserting the NAV reconciliation identity before storing to data/derived/explain_l1.parquet.
+        code:
+          - fn: randr.explain.l1.run_l1
+          - fn: randr.explain.l1.assert_l1_reconciles
+
+  - id: carino-linking
+    title: Carino geometric multi-period linking
+    gist: Links daily Level 1 percentage contributions into MTD and full-window returns alongside exact cumulative SEK P&L.
+    inputs: [explain-l1]
+    derivation:
+      from:
+        - id: explain-l1
+          gives: "Daily per-position Level 1 percentage contributions $c_{i,t}^{(k)}$ summing to the daily portfolio return $r_t$, together with exact daily SEK P&L $\\Delta \\mathrm{MV}_{i,t}$."
+      steps:
+        - phase: "I. Compute daily Level 1 return contributions"
+          why: "Multi-period linking requires an additive daily attribution $r_t = \\sum_{i,k} c_{i,t}^{(k)}$ and exact daily SEK P&L on every business day in the horizon."
+          output: explain-l1
+          include: [1, 2]
+        - phase: "II. Scale by Carino factors and aggregate over the period"
+          why: "Arithmetic sums of daily percentage contributions do not compound to $R = \\prod_t (1+r_t) - 1$, so each day is weighted by $k_t = \\frac{\\ln(1+r_t)/r_t}{\\ln(1+R)/R}$ before summing by instrument, type, or currency."
+          output: carino-linking
+          include: [1, 2]
+    steps:
+      - title: Carino smoothing factors
+        in: Daily portfolio performance return series.
+        out: Daily Carino weights k_t whose weighted sum of r_t equals the compounded return R.
+        text: |
+          Each day's percentage contribution is scaled by the ratio of its logarithmic return-to-arithmetic ratio to the window's ratio, with a Taylor limit near zero.
+        math: |
+          k_t = \frac{\ln(1+r_t)/r_t}{\ln(1+R)/R}, \quad R = \prod_t (1+r_t) - 1
+        code:
+          - fn: randr.explain.linking.carino_factors
+      - title: Period rollup by instrument, type, or currency
+        in: Daily Level 1 table and grouping keys.
+        out: Linked percentage contributions summing to R alongside exact cumulative SEK P&L.
+        text: |
+          Applies the daily Carino factors to each Level 1 component and aggregates over the requested grouping keys together with exact cumulative SEK P&L.
+        code:
+          - fn: randr.explain.linking.link_period
