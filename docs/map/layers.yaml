@@ -27,4 +27,4 @@ layers:
   - id: explain
     title: P&L explain
     blurb: Daily NAV reconciliation and multi-period attribution across the window.
-    outputs: [explain-l1, carino-linking]
+    outputs: [explain-l1, carino-linking, explain-l2, explain-dashboard]

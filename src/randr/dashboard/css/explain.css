@@ -1,0 +1,50 @@
+/* explain dashboard additions to randr.css: two-panel rows, waterfall & NAV charts, contribution bars, reconciliation & hygiene tables. Colours only through tokens. */
+.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 22px; align-items: start; }
+.two.wide { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+.panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 12px 14px 14px; }
+.panel .more, .sec-h .more { font-size: 12.5px; margin-left: auto; white-space: nowrap; }
+.panel h2 { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.hz[hidden], .tab-pane[hidden] { display: none; }
+.chart .bar { fill: var(--s1); }
+.chart .bar.pos { fill: var(--rise); }
+.chart .bar.neg { fill: var(--fall); }
+.chart .bar.tot { fill: var(--s1); }
+.chart .line { fill: none; stroke: var(--s1); stroke-width: 2; }
+.chart .line.s2 { stroke: var(--s2); stroke-width: 1.5; }
+.chart .zero { stroke: var(--rule-2); stroke-dasharray: 3 3; }
+.chart text.lab { fill: var(--ink); font-weight: 600; }
+.chart text.tick { fill: var(--ink-3); }
+.exp-tbl td.n, .exp-tbl th.n { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.exp-tbl.grouped { table-layout: fixed; width: 100%; }
+.exp-tbl.grouped th:nth-child(1) { width: 25%; }
+.exp-tbl.grouped th:nth-child(2) { width: 6%; }
+.exp-tbl.grouped th:nth-child(n+3):nth-child(-n+7) { width: 11%; }
+.exp-tbl.grouped th:nth-child(8) { width: 14%; }
+.exp-tbl.grouped td:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.exp-tbl th[data-k] { cursor: pointer; user-select: none; }
+.exp-tbl th[aria-sort="descending"]::after { content: " ▾"; }
+.exp-tbl th[aria-sort="ascending"]::after { content: " ▴"; }
+.exp-tbl tr.tot td { font-weight: 600; border-top: 1.5px solid var(--rule-2); }
+.exp-tbl tr.grp-row { cursor: pointer; background: var(--calm); font-weight: 600; }
+.exp-tbl tr.grp-row:hover { filter: brightness(0.97); }
+.exp-tbl tr.child-row td:first-child { padding-left: 24px; }
+.exp-tbl .grp-btn { background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+.exp-tbl .grp-caret { display: inline-block; width: 1em; text-align: center; color: var(--ink-2); }
+.exp-tbl .neg { color: var(--fall); }
+.exp-tbl .pos { color: var(--rise); }
+.exp-tbl .ty { color: var(--ink-3); font-size: 11.5px; }
+.exp-scroll { max-height: 420px; overflow-y: auto; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
+.period-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 12px; }
+.period-bar .seg { margin: 0; }
+.day-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; font-size: 13px; }
+.day-bar[hidden] { display: none; }
+.day-bar select, .day-bar button { font: inherit; background: var(--surface); color: var(--ink); border: 1px solid var(--rule-2); border-radius: 4px; padding: 4px 8px; cursor: pointer; }
+.exp-tbl tr[data-day] { cursor: pointer; }
+.exp-tbl tr[data-day]:hover { background: var(--calm); }
+.exp-tbl tr[data-day].sel { background: var(--calm); font-weight: 600; }
+.day-sub { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--ink-2); margin: 14px 0 6px; }
+.chart .mk-day { stroke: var(--rise); stroke-width: 1.5; stroke-dasharray: 3 3; }
+.chart .dot-day { fill: var(--rise); }
+@media (max-width: 900px) { .two, .two.wide { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 640px) { .chart text { font-size: 19px; } }

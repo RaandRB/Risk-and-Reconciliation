@@ -1,20 +1,23 @@
-"""V2 has one list, README's "## V2", each item with a stable id (V2.1, V2.2, ...). Everywhere else cites an id that exists;
-a bare "V2" outside that list (other than "the V2 list") is a second, drifting list. (Decision and card checks: `workbench check`.)"""
+"""V2 has one list, SPEC.md's "## V2", each item with a stable id (V2.1, V2.2, ...). Everywhere else cites an id that exists;
+a bare "V2" outside that list (other than "the V2 list") is a second, drifting list."""
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-README = (ROOT / "README.md").read_text()
-V2_SECTION = re.search(r"^## V2\n.*?(?=^## |\Z)", README, flags=re.M | re.S).group(0)
+SPEC = (ROOT / "SPEC.md").read_text()
+V2_SECTION = re.search(r"^## V2\n.*?(?=^## |\Z)", SPEC, flags=re.M | re.S).group(0)
 V2_IDS = re.findall(r"^- \[[ xX]\] (V2\.\d+) ", V2_SECTION, flags=re.M)
 BARE_V2 = re.compile(r"(?<!## )\bV2\b(?!\.(?:\d|n\b)|\\\.| list)")
 DOCS = {p.relative_to(ROOT).as_posix(): p.read_text() for p in
-        [ROOT / "SPEC.md", ROOT / "workbench" / "decisions-legacy.md", *sorted((ROOT / "scripts").glob("build_*.py"))]}
-DOCS["workbench/decisions.yaml (cards)"] = "\n".join(  # the superseded phrases and the board's own settings quote old wording
-    l for l in (ROOT / "workbench" / "decisions.yaml").read_text().splitlines() if not l.strip().startswith(("supersedes:", "later:")))
-DOCS["README.md"] = README.replace(V2_SECTION, "")
+        [ROOT / "README.md", *sorted((ROOT / "scripts").glob("build_*.py"))]}
+DOCS["SPEC.md"] = SPEC.replace(V2_SECTION, "")
+if (ROOT / "workbench" / "decisions-legacy.md").exists():
+    DOCS["workbench/decisions-legacy.md"] = (ROOT / "workbench" / "decisions-legacy.md").read_text()
+if (ROOT / "workbench" / "decisions.yaml").exists():
+    DOCS["workbench/decisions.yaml (cards)"] = "\n".join(  # the superseded phrases and the board's own settings quote old wording
+        l for l in (ROOT / "workbench" / "decisions.yaml").read_text().splitlines() if not l.strip().startswith(("supersedes:", "later:")))
 
 
 def test_v2_list_has_unique_ids():

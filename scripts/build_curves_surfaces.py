@@ -587,8 +587,8 @@ def figures():
 
 # ------------------------------------------------------------------ content
 def v2_items():
-    """Items of the V2 list in README.md, the one place they are written."""
-    txt = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8").split("\n## V2\n", 1)[1].split("\n## ", 1)[0]
+    """Items of the V2 list in SPEC.md, the one place they are written."""
+    txt = (Path(__file__).parents[1] / "SPEC.md").read_text(encoding="utf-8").split("\n## V2\n", 1)[1].split("\n## ", 1)[0]
     return [html.escape(re.sub("\x60([^\x60]+)\x60", r"\1", m)) for m in re.findall(r"^- \[[ xX]\] (.*)$", txt, flags=re.M)]
 
 

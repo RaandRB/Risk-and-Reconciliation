@@ -584,6 +584,27 @@ def fig_carino_linking(D):
             "Carino-linked full-window percentage return contribution by instrument type.")
 
 
+def fig_explain_l2(D):
+    df = D.pq("derived/explain_l2.parquet")
+    factors = ["Time", "Spot", "Rates", "Vol", "ZSpread", "Div", "FX", "unexplained"]
+    vals = [float(df[f].mul(df["nav_prev"]).sum() / 1e6) for f in factors]
+    det_max = float(df[df["type"].isin(["CASH", "INDEX", "BOND", "IRS", "OPT", "VARSWAP"]) & (df["tags"] == "")]["unexplained_bp"].abs().max())
+    return (lambda w, h, sm: bars_fig(w, h, factors, vals, "Level 2 cumulative P&L", lambda v: f"{v:,.2f}", sm, cls=["s2" if v < 0 else "s1" for v in vals]),
+            [("Days", str(df["date"].nunique())), ("Max det |unexpl|", f"{det_max:.3f} bp")],
+            "Cumulative SEK m Price P&L by Level 2 Shapley factor across the window.")
+
+
+def fig_explain_dashboard(D):
+    df = D.pq("derived/explain_l1.parquet")
+    daily = df.groupby("date", sort=True).agg(nav=("nav", "first"), nav_prev=("nav_prev", "first")).reset_index()
+    nav0 = float(daily.iloc[0]["nav_prev"])
+    cum = (daily["nav"] - nav0).to_numpy() / 1e6
+    x = days(daily["date"])
+    return (lambda w, h, sm: line_fig(w, h, [(x, cum)], "Cumulative NAV P&L", dfmt, lambda v: f"{v:+.2f}", ylabel="MSEK", small=sm),
+            [("Days", str(len(daily))), ("Cum P&L", f"{cum[-1]:+.2f} MSEK")],
+            "Cumulative SEK m portfolio P&L across the 241-day explain window.")
+
+
 FIGS = {
     "synthetic-world": fig_synthetic_world, "raw-feeds": fig_raw_feeds, "clean-market": fig_clean_market, "universe": fig_universe,
     "conventions": fig_conventions, "book": fig_book, "ois-curve": fig_ois, "ibor-curve": fig_ibor, "bond-zspread": fig_zspread,
@@ -592,7 +613,7 @@ FIGS = {
     "price-barrier": pos_fig("BARRIER"), "price-varswap": pos_fig("VARSWAP"), "price-volswap": pos_fig("VOLSWAP"), "price-basket": pos_fig("BASKET"),
     "nav": fig_nav, "factor-panel": fig_factors, "scenario-set": fig_scenarios, "vol-scenarios": fig_volpca, "shocked-snapshot": fig_shock,
     "pnl-matrix": fig_pnl, "var-es": fig_varES, "contributions": fig_contrib, "sensitivities": fig_sens, "taylor-addon": fig_taylor, "backtest": fig_backtest,
-    "explain-l1": fig_explain_l1, "carino-linking": fig_carino_linking,
+    "explain-l1": fig_explain_l1, "carino-linking": fig_carino_linking, "explain-l2": fig_explain_l2, "explain-dashboard": fig_explain_dashboard,
 }
 
 
