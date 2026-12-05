@@ -30,13 +30,14 @@ DEPS.update({t: _RISK for t in ("pnl", "base")})
 DEPS["sens"] = _RISK + ("risk/sensitivities.py",)
 DEPS.update({t: _RISK + ("risk/backtest.py", "risk/measures.py") for t in ("backtest", "backtest_factor", "backtest_smoke")})       # the daily backtest rows and the per-factor exceptions
 DEPS["explain_l1"] = _MODEL + ("book", "pricing", "explain/l1.py", "explain/linking.py")
+DEPS["explain_l2"] = _MODEL + ("book", "pricing", "explain/l1.py", "explain/l2.py")
 BATCH = ("curves", "zspread", "svi_jw", "vol_grid", "vol_checks")
 # Files outside src/randr that change a table without a code change: the locked environment, the stored inputs, the config the pricers and
 # the book read. A directory is every file under it; the risk tables also read the batch tables (their bytes, not their key).
 _ENV = ("uv.lock",)
 INPUTS: dict[str, tuple[str, ...]] = {t: _ENV + ("data/canonical/market", "data/canonical/universe") for t in BATCH}
 _RISK_IN = _ENV + ("config/params.yaml", "config/book.yaml", "config/book_rules.yaml") + tuple(f"data/derived/{t}.parquet" for t in BATCH)
-INPUTS.update({t: _RISK_IN for t in ("pnl", "base", "sens", "backtest", "backtest_factor", "backtest_smoke", "explain_l1")})
+INPUTS.update({t: _RISK_IN for t in ("pnl", "base", "sens", "backtest", "backtest_factor", "backtest_smoke", "explain_l1", "explain_l2")})
 REPO = SRC.parents[1]
 
 

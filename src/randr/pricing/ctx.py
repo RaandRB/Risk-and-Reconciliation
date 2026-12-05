@@ -14,3 +14,4 @@ class PricingContext:
     bins: int = 60                  # equal-count bins for E[V | S] in the SLV calibration
     bergomi: object = None          # pricing.bergomi.Bergomi overriding the stored parameters (tests)
     corr_bump: float = 0.0          # added to every off-diagonal basket correlation (the correlation sensitivity, part 7)
+    steps: int | None = None        # override daily step count (pinned to n_{t-1} inside Level 2 Shapley)

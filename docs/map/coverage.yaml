@@ -20,6 +20,9 @@ scripts:
   - file: run_risk.py
     does: "Revalues the book in every scenario of a day and stores the P&L matrix and base values."
     makes: [pnl-matrix, nav]
+  - file: run_explain.py
+    does: "Computes and stores the daily Level 1 and Level 2 P&L explain tables across the window."
+    makes: [explain-l1, explain-l2]
   - file: build_backtest.py
     does: "Forecasts the book one-day risk on each past day and compares it with the next day realised P&L."
     makes: [backtest]
@@ -38,6 +41,9 @@ scripts:
   - file: build_risk.py
     does: "Draws the risk page: expected shortfall, where it sits, and whether it can be trusted."
     makes: []
+  - file: build_explain.py
+    does: "Draws the P&L explain dashboard and exposition from the stored explain_l1 and explain_l2 tables."
+    makes: [explain-dashboard]
   - file: build_writeup.py
     does: "Draws the one-page explainer of the synthetic market."
     makes: []

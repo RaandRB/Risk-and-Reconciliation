@@ -362,7 +362,9 @@ outputs:
         text: |
           Curves are fitted in order. The three OIS curves first, each on its own quotes. The two IBOR curves next, because each is discounted on its currency's OIS curve. Bond Z-spreads last, against the OIS curve of the bond's currency.
         code:
+          - fn: randr.market.market.fit_curves
           - fn: randr.market.market.build_market
+            from: d = snap.date.date()
             to: z = {
         uses: [randr.curves.fit.fit_ois, randr.curves.fit.fit_proj, randr.curves.bonds.zspread]
       - title: Attach a surface to each index
@@ -371,8 +373,8 @@ outputs:
         text: |
           The grid is stored in log-moneyness relative to the forward. So the surface gets the day's forward as a function of maturity, from [[o:forwards]], and prices any strike and expiry against it. If the snapshot has no grids (the batch has not run), no surface is built.
         code:
-          - fn: randr.market.market.build_market
-            from: m = Market(snap, fits, z)
+          - fn: randr.market.market.fit_surfaces
+          - fn: randr.market.market.assemble_market
         uses: [randr.surfaces.surface.Surface]
       - title: What the Market answers
         in: A Market.

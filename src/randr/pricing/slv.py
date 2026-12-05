@@ -123,7 +123,7 @@ def put_price(S0, K, H, T, lnF, df, lev, rho, xi, kappa, eta, paths, seed):
 def _setup(terms, market, ctx):
     u = terms["underlying_id"]
     T = T_of(market, terms["expiry"])
-    n = max(int(np.ceil(T * STEPS_PER_YEAR)), 1)
+    n = (ctx.steps if ctx is not None else None) or max(int(np.ceil(T * STEPS_PER_YEAR)), 1)
     tt = np.linspace(0, T, n + 1)
     lnF = np.log(np.asarray(market.index_fwd(u, tt), float))
     lnF[0] = np.log(market.snap.spots[u])
@@ -140,7 +140,7 @@ def barrier(terms, market, state, ctx, pid=None) -> float:
     u, T, n, lnF = _setup(terms, market, ctx)
     b = ctx.bergomi or load_bergomi(u, market.date)
     rho, xi, kappa = heston_part(b, ctx.eta)
-    lev = ctx.frozen_leverage or calibrate(market.surfaces[u], lnF, T, rho, xi, kappa, ctx.eta, ctx.paths, ctx.bins, ctx.seed)
+    lev = ctx.frozen_leverage or calibrate(market.surfaces[u], lnF, T, rho, xi, kappa, ctx.eta, ctx.paths, ctx.bins, ctx.seed, steps=n)
     v, _ = put_price(market.snap.spots[u], terms["strike"], terms["barrier"], T, lnF, df1(market.ois(terms["ccy"]), T), lev, rho, xi, kappa, ctx.eta, ctx.paths, ctx.seed)
     return terms["quantity"] * v
 

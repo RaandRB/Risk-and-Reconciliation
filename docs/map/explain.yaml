@@ -83,3 +83,98 @@ outputs:
           Applies the daily Carino factors to each Level 1 component and aggregates over the requested grouping keys together with exact cumulative SEK P&L.
         code:
           - fn: randr.explain.linking.link_period
+
+  - id: explain-l2
+    title: Level 2 Shapley factor attribution
+    gist: Exact active-group Shapley decomposition of daily Level 1 Price return into Time, Spot, Rates, Vol, ZSpread, Div, and FX.
+    inputs: [explain-l1, daily-market]
+    stored: [data/derived/explain_l2.parquet]
+    derivation:
+      from:
+        - id: explain-l1
+          gives: "Daily Level 1 Price return, end-of-day FX rate, and prior-day NAV per position."
+        - id: daily-market
+          gives: "Factored curve fits, surface fits, and assembled markets across factor subsets."
+      steps:
+        - phase: "I. Pre-compute factored markets and subset states"
+          why: "Holding t-1 par quotes and vol grids fixed under sticky-tenor roll-down and pinning Z-spreads prevents curve roll-down from leaking into ZSpread, while tying realized variance and knock-in flags to Spot."
+          output: daily-market
+          include: [2, 3]
+        - phase: "II. Evaluate active-group Shapley subsets and check tolerances"
+          why: "Evaluating only each instrument's active factor groups with pinned MC step counts and t-1 Bergomi parameters isolates monthly refits and step transitions into tagged unexplained."
+          output: explain-l2
+          include: [1, 2]
+    steps:
+      - title: Factored market preparation and subset state
+        in: Consecutive snapshots and book states at t-1 and t.
+        out: Four curve fits (Time x Rates), two surface fits (Vol), and subset Market/State builders.
+        text: |
+          Pre-computes the four curve fits and two surface fits once per day, rebinding Surface.fwd to the assembled Market and keeping var/knocked tied to Spot while fixings/cash follow Time.
+        code:
+          - fn: randr.explain.l2.prepare_day
+          - fn: randr.explain.l2.DayMarkets
+          - fn: randr.explain.l2.state_for
+        uses: [randr.market.market.fit_curves, randr.market.market.fit_surfaces, randr.market.market.assemble_market]
+      - title: Active-group Shapley decomposition and tolerance check
+        in: Book, consecutive snapshots/states, and Level 1 daily rows.
+        out: Factor attributions, unexplained return, and discrete-event tags per position and day.
+        text: |
+          Computes exact Shapley values over each instrument's active factor groups with pinned MC steps and t-1 Bergomi parameters, tags discrete events, and verifies deterministic (< 0.05 bp) and MC (< 10 bp) unexplained tolerances.
+        math: |
+          \phi_g = \sum_{S \subseteq A \setminus \{g\}} \frac{|S|!(|A|-|S|-1)!}{|A|!} \bigl(V(S \cup \{g\}) - V(S)\bigr)
+        code:
+          - fn: randr.explain.l2.shapley_weights
+          - fn: randr.explain.l2.decompose_l2_day
+            from: weights = shapley_weights
+            to: explained = float
+          - fn: randr.explain.l2.check_l2_tolerances
+          - fn: randr.explain.l2.run_l2
+            from: with ProcessPoolExecutor
+            to: return out
+        uses: [randr.pricing.book.PRICERS, randr.pricing.ctx.PricingContext]
+
+  - id: explain-dashboard
+    title: Explain dashboard, diagnostics & model reserve
+    gist: Hygiene checks, greek-based Taylor cross-check, SLV/Bergomi model reserve, Carino tables, and reports/explain.html.
+    inputs: [explain-l1, carino-linking, explain-l2, sensitivities]
+    stored: [reports/explain.html, reports/explain_writeup.html]
+    derivation:
+      from:
+        - id: explain-l1
+          gives: "Daily Level 1 accounting components, NAV, and closed-form bench_local values."
+        - id: explain-l2
+          gives: "Daily Level 2 Shapley factor attributions, unexplained bp, and discrete-event tags."
+        - id: sensitivities
+          gives: "Base-date (2025-12-01) factor deltas and gammas for the 1-day Taylor cross-check."
+      steps:
+        - phase: "I. Run diagnostics, model reserve, and Taylor cross-check"
+          why: "Daily hygiene checks, SLV/Bergomi model reserves, and the delta-gamma-vega Taylor cross-check validate the stored explain tables before rendering."
+          output: explain-dashboard
+          include: [1]
+        - phase: "II. Render static HTML dashboard and exposition"
+          why: "Present the waterfall, cumulative P&L, Carino-linked tables, diagnostics, and step-by-step exposition in RandR's quiet-map style."
+          output: explain-dashboard
+          include: [1]
+    steps:
+      - title: Hygiene checks, model reserve, and Taylor cross-check
+        in: Stored explain_l1, explain_l2, and sens tables.
+        out: Diagnostics summary, model reserve table, Taylor comparison, waterfall, and daily reconciliation table.
+        text: |
+          Flags stale flat prices, sign flips, moves above 50 bp, knock-ins, and trades/expiries; computes SLV vs BS and Bergomi vs sqrt(variance) reserves from bench_local; cross-checks 2025-12-02 Price+FX ex-Time against Taylor P&L; and aggregates the Carino waterfall and daily reconciliation.
+        code:
+          - fn: randr.explain.diagnostics.hygiene_checks
+            from: active =
+            to: return {
+          - fn: randr.explain.diagnostics.model_reserve
+          - fn: randr.explain.diagnostics.taylor_crosscheck
+            from: fp = factor_panel
+            to: return out
+          - fn: randr.explain.diagnostics.reconciliation_table
+          - fn: randr.explain.diagnostics.waterfall_summary
+          - fn: randr.explain.diagnostics.daily_payload
+            from: days = {}
+            to: '"rows": ['
+          - fn: randr.explain.diagnostics.build_explain_data
+            from: rec = reconciliation_table
+            to: return {
+        uses: [randr.risk.taylor.taylor_pnl, randr.scenarios.factors.factor_panel, randr.scenarios.vol.vol_pca, randr.explain.linking.link_period]

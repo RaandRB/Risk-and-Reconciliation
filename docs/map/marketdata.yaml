@@ -5,7 +5,7 @@ outputs:
     title: The synthetic world
     gist: A simulated market (index spots and variance, policy rates and curves, FX, government bonds, listed contracts) from which every vendor quote is derived. It is the hidden truth the rest of the system tries to recover.
     inputs: []
-    stored: [data/_generator_truth, config/real_smiles/spx_smiles.parquet]
+    stored: [data/_generator_truth]
     steps:
       - title: Draw the parameters once
         in: The ranges in the generator configuration, each written as a pair $[lo, hi]$, and a seeded random generator.

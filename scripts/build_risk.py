@@ -95,9 +95,9 @@ T = lambda s: html.escape(s, quote=False)
 
 
 def v2_items():
-    """The V2 list in README.md, the one place it is written: {id: text}."""
+    """The V2 list in SPEC.md, the one place it is written: {id: text}."""
     import re
-    txt = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8").split("\n## V2\n", 1)[1].split("\n## ", 1)[0]
+    txt = (Path(__file__).parents[1] / "SPEC.md").read_text(encoding="utf-8").split("\n## V2\n", 1)[1].split("\n## ", 1)[0]
     return {m[0]: html.escape(m[1]) for m in re.findall(r"^- \[[ xX]\] (V2\.\d+) (.*)$", txt, flags=re.M)}
 
 

@@ -103,9 +103,9 @@ def integrated_variance(strip, b: Bergomi, T: float, paths: int, seed: int, step
     return acc * dt / T
 
 
-def vol_swap_fair(strip, b: Bergomi, T: float, paths: int, seed: int, w: float = 0.0, rv: float = 0.0):
+def vol_swap_fair(strip, b: Bergomi, T: float, paths: int, seed: int, w: float = 0.0, rv: float = 0.0, steps: int | None = None):
     """(fair vol, standard error) of the swap with realised variance rv so far (annualised, share w of the observations)."""
-    I = integrated_variance(strip, b, T, paths, seed)
+    I = integrated_variance(strip, b, T, paths, seed, steps=steps)
     x = np.sqrt(np.maximum(w * rv + (1 - w) * I, 0.0))
     return float(x.mean()), float(x.std(ddof=1) / np.sqrt(len(x)))
 
@@ -124,5 +124,5 @@ def vol_swap(terms, market, state, ctx) -> float:
         fair = np.sqrt(max(rv, 0.0))
     else:
         b = ctx.bergomi or load_bergomi(u, market.date)
-        fair, _ = vol_swap_fair(xi0_strip(market.surfaces[u], lambda x: float(market.index_fwd(u, [x])[0]), T), b, T, ctx.paths, ctx.seed, w, rv)
+        fair, _ = vol_swap_fair(xi0_strip(market.surfaces[u], lambda x: float(market.index_fwd(u, [x])[0]), T), b, T, ctx.paths, ctx.seed, w, rv, steps=ctx.steps)
     return float(terms["vega_notional"] * 100 * (fair - terms["strike_vol"]) * df)

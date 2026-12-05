@@ -49,18 +49,35 @@ class Market:
         return float(max(np.abs(f.resid).max() for f in self.fits.values()))
 
 
-def build_market(snap: Snapshot, interp: str = "mc") -> Market:
-    """Fit the OIS curve of each currency, the IBOR curves on top, the bond Z-spreads, and a Surface per index grid in the snapshot."""
+def fit_curves(snap: Snapshot, interp: str = "mc") -> dict[str, Fit]:
+    """Fit the OIS curve of each currency and the IBOR projection curves on top."""
     d = snap.date.date()
-    fits = {}
+    fits: dict[str, Fit] = {}
     for ccy, cid in OIS.items():
         ten, v = snap.par[cid]
         fits[cid] = fit_ois(list(ten), v, cid, d, interp)
     for cid, ccy in PROJ.items():
         ten, v = snap.par[cid]
         fits[cid] = fit_proj(list(ten), v, cid, fits[OIS[ccy]].curve, d, interp)
-    z = {b.id: zspread(bond_cashflows(b.terms, d), fits[OIS[b.terms.ccy]].curve, b.dirty) for b in snap.bonds}
+    return fits
+
+
+def fit_surfaces(snap: Snapshot) -> dict[str, Surface]:
+    """Fit an un-bound SVI-JW / eSSVI Surface per index vol grid in the snapshot (independent of date/forwards)."""
+    return {u: Surface.from_grid(W) for u, W in snap.vols.items()}
+
+
+def assemble_market(snap: Snapshot, fits: dict, z: dict, surfaces: dict) -> Market:
+    """Assemble a Market from pre-fitted curves, explicit bond Z-spreads, and pre-fitted surfaces with fwd rebound."""
     m = Market(snap, fits, z)
-    for u, W in snap.vols.items():
-        m.surfaces[u] = Surface.from_grid(W, lambda T, u=u: m.index_fwd(u, T))
+    for u, s in surfaces.items():
+        m.surfaces[u] = Surface(s.W, s.fit, s.kinds, lambda T, u=u: m.index_fwd(u, T), s.essvi)
     return m
+
+
+def build_market(snap: Snapshot, interp: str = "mc") -> Market:
+    """Fit the OIS curve of each currency, the IBOR curves on top, the bond Z-spreads, and a Surface per index grid in the snapshot."""
+    d = snap.date.date()
+    fits = fit_curves(snap, interp)
+    z = {b.id: zspread(bond_cashflows(b.terms, d), fits[OIS[b.terms.ccy]].curve, b.dirty) for b in snap.bonds}
+    return assemble_market(snap, fits, z, fit_surfaces(snap))
