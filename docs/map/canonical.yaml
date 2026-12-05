@@ -1,0 +1,632 @@
+# The data layer: cleaned market, contract universe, conventions, book. OWNER: canonical writer (W2).
+outputs:
+  - id: clean-market
+    title: Cleaned market tables and the fix log
+    gist: The vendors' raw prints become one trusted table per kind of market data, with every correction, drop and unit change written to a fix log. Every model reads these tables and nothing earlier.
+    inputs: [raw-feeds, universe, conventions]
+    stored: [data/canonical/market, data/canonical/quality/fixes.parquet, data/canonical/quality/corrections.parquet]
+    steps:
+      - title: The latest print wins
+        in: Every raw print of a dataset, each with the time it was ingested.
+        out: One value per (value date, ticker, field) and a flag saying whether a later print replaced the first one.
+        text: |
+          Vendors re-send a number when they correct it. For each key the print ingested last is the truth, and the key is marked as corrected. The first print is kept in the fix log, so nothing is lost.
+
+          A second build with the flag `first_print` keeps the first print instead. That gives the data as it stood before any correction, which is what a point-in-time read needs later.
+        code:
+          - fn: randr.canonical.market.Cleaner.clean
+            from: tag = f"{src}/{ds}"
+            to: "cur[\"revised\"] ="
+        uses: [randr.marketdata.raw.latest, randr.marketdata.raw.corrections]
+        checks: [clean-market-correction-applied]
+      - title: Republications on a closed market are dropped
+        in: The current prints and the local calendar of the market each dataset describes.
+        out: Only prints whose local market was open on the value date.
+        text: |
+          Some vendors repeat the last close on a local holiday. Such a number is stale, not a new observation, and a model fitted to it would see a zero move. For datasets that behave this way the row is dropped when the local calendar says the market was closed.
+        code:
+          - fn: randr.canonical.market.Cleaner.clean
+            from: m = META[(src, ds)]
+            to: cur = cur[~closed]
+        uses: [randr.conventions.calendar.Calendars]
+        checks: [clean-market-holiday-republication]
+      - title: Fat fingers and impossible values are dropped
+        in: The remaining prints of one series, in date order.
+        out: The series without spike-and-revert prints, non-finite values and non-positive implied vols.
+        text: |
+          A fat finger jumps away and comes straight back. A change is called a spike when it is more than 12 robust standard deviations of the series' own changes and the next change undoes at least half of it. The scale is the median absolute change times 1.4826, with a floor of 0.2% of the level or one tick, so quiet or step-like series are not scored against zero.
+
+          A genuine one-day move, such as a US overnight rate at month end, is exempted by date. Implied vols at or below zero cannot be real and are dropped as invalid.
+        math: |
+          \frac{|\Delta_t|}{\hat\sigma} > 12, \qquad \operatorname{sign}\Delta_t = -\operatorname{sign}\Delta_{t+1}, \qquad |\Delta_{t+1}| > \tfrac12 |\Delta_t|
+
+          \hat\sigma = \max\big(1.4826\,\operatorname{med}|\Delta|,\ 0.002\,\overline{|x|},\ \text{tick}\big)
+        code:
+          - fn: randr.marketdata.raw.outliers
+            expect: ["z: float = 12.0", "2e-3 * level", "1.4826"]
+          - fn: randr.canonical.market.Cleaner.clean
+            from: bad = cur.value.isna()
+            to: bad |= neg
+        checks: [clean-market-spike-revert, clean-market-month-end-exempt, clean-market-nonpositive-vol, clean-market-nonfinite]
+      - title: Units become decimal, names become canonical ids
+        in: Cleaned prints in vendor units, with vendor tickers and tenor strings.
+        out: Rates and vols as decimals (0.0175 is 1.75 per cent), tenors as normalised strings and year fractions, and a canonical instrument id on every row.
+        text: |
+          Vendors quote rates and vols in percent. A value in a percent unit is multiplied by 0.01 so that every table speaks decimals. Tenors such as 12 Mo are rewritten to 1Y and turned into year fractions (overnight and tomorrow-next are 1 and 2 over 360 days).
+
+          The vendor ticker is mapped to the universe's id through the cross-reference table, honouring the dates each mapping was valid. A ticker used for two contracts in turn therefore maps to the right one on each date.
+        math: |
+          x_{\text{decimal}} = 0.01\, x_{\text{pct}}, \qquad \tau(n\mathrm{M}) = \frac{n}{12}, \quad \tau(n\mathrm{W}) = \frac{7n}{365}, \quad \tau(n\mathrm{D}) = \frac{n}{365}
+        code:
+          - fn: randr.canonical.market.Cleaner.clean
+            from: cur = cur[~bad].copy()
+            to: cur["source"] = tag
+          - fn: randr.canonical.market.tenor_years
+          - fn: randr.canonical.market._map
+            from: x = xref[
+            to: return pd.Series(out.values
+        uses: [randr.canonical.market.norm_tenor]
+      - title: Option chains are checked across strikes
+        in: One day's settlements of one expiry and one call or put, sorted by strike, with tick sizes from the universe.
+        out: A flag for each settlement price that breaks convexity in strike, and for each implied vol that sits off its neighbours.
+        text: |
+          An option price cannot be tested against its own yesterday, because a cheap short-dated option can triple for real. It can be tested against its neighbours on the same day. The price of a call or put is convex in strike, so the butterfly of three adjacent strikes cannot be negative, apart from tick rounding.
+
+          A print that is too high makes its own butterfly negative and the neighbours' positive; a print too low does the opposite. Requiring that signature removes the bad print and keeps its good neighbours. The two ends of a chain have no butterfly and are only tested for a gross break of monotonicity. An implied vol further than a factor 1.5 from the mean of its neighbours is blanked, and the price is kept.
+        math: |
+          w = \frac{k_{+} - k}{k_{+} - k_{-}}, \qquad \text{fly} = w\,p_{-} + (1-w)\,p_{+} - p \ \ge\ -\big(4\,\text{tick} + 0.03\,p\big)
+
+          \left|\ln \frac{\sigma}{\tfrac12(\sigma_{-}+\sigma_{+})}\right| \le \ln 1.5
+        code:
+          - fn: randr.canonical.market.chain_outliers
+            from: p1, p3 = g.settle_price.shift(1)
+            to: bad_p = high | low
+          - fn: randr.canonical.market.chain_outliers
+            from: call = x.cp == "C"
+            to: return pd.Series(bad_p
+        checks: [clean-market-chain-butterfly, clean-market-chain-ends, clean-market-iv-off-smile]
+      - title: Tables are assembled, one row per key
+        in: The cleaned pieces of every dataset and the universe's cross-reference.
+        out: Nine canonical tables, each keyed and sorted, and the fix log.
+        text: |
+          Each table is built from its sources: fixings, curve quotes, index closes with dividends, the vendor vol grid, FX (market snapshot and ECB reference) and bond prices, then the listed futures and options. Futures are tested by time series, option chains across strikes. A dirty bond price is the clean price plus accrued.
+
+          A row without a canonical id stops the build. Duplicate keys, which arise when two sources give the same observation, keep the last.
+        code:
+          - fn: randr.canonical.market.build
+            from: fut = cur[cur.instrument_id.str.startswith("FUT.")]
+            to: t["future_eod"].append(
+          - fn: randr.canonical.market.build
+            from: out = {}
+            to: return out, fixes
+        checks: [clean-market-future-spike, clean-market-incomplete-row, clean-market-unmapped-id, clean-market-duplicate-key]
+      - title: What the data looked like on a past day
+        in: A canonical table, a date, and the corrections table (first print against final value).
+        out: The table as it stood at the end of that day.
+        text: |
+          A backtest must not use a number that was only corrected next month. Each correction is stored with the day it was published. Reading as of a date removes rows dated or published later and puts the first print back where a correction came after that date. A key that had no first print is dropped.
+        code:
+          - fn: randr.canonical.market.corrections
+          - fn: randr.canonical.market._as_of
+            from: df = df[df.date <= as_of]
+        uses: [randr.canonical.market.load, randr.canonical.market.key_str]
+        checks: [clean-market-as-of-guard]
+
+  - id: universe
+    title: Contract universe
+    gist: One registry row for every instrument the system can hold or observe, with its versioned terms and the map from each vendor symbol to one canonical id.
+    inputs: [raw-feeds, conventions]
+    stored: [data/canonical/universe/instruments.parquet, data/canonical/universe/xref.parquet, data/canonical/universe/terms]
+    steps:
+      - title: A registry says what a contract is
+        in: Nothing; this is a definition.
+        out: For each contract type, its id pattern, its terms (name, type, unit, meaning), its life, where its daily marks live and which model prices it.
+        text: |
+          Everything else checks itself against this registry: a terms table must have exactly the registry's columns, and the page of contract types is generated from it. A type is a reference entity (index, FX pair, rate index), a government bond, a listed future or option, an OTC trade (swap, barrier, variance swap, volatility swap, basket) or cash.
+        code:
+          - fn: randr.canonical.contracts.Term
+          - fn: randr.canonical.contracts.ContractType
+      - title: Reference entities are defined, not discovered
+        in: The index, FX and rate-index definitions, and the raw tickers seen for each.
+        out: Header and terms rows for three indices, three FX pairs and the policy, overnight and term rates, plus the symbols that map to them.
+        text: |
+          Indices, FX pairs and rate indices are static facts: their currency, calendar and day count do not come from a feed. They are written once as configuration, and the raw data is used only to say from which date to which date each vendor ticker was seen.
+        code:
+          - fn: randr.canonical.universe.build
+            from: "# -------- indices"
+            to: terms["FXPAIR"] = fx
+          - fn: randr.canonical.universe.RATE_DEF
+            from: '"RATE.RIKSBANK_POLICY"'
+            to: '"RATE.SWESTR"'
+      - title: Each exchange file is mapped to one layout
+        in: An exchange's own series list, with its own column names.
+        out: One common layout of root, expiry, strike, call or put, multiplier and tick, and a deterministic id.
+        text: |
+          Four exchanges publish their lists differently. One small adapter per exchange renames the columns. The id is built from the terms, so the same contract gets the same id from any source and any rebuild: an option is OPT, the product code, the expiry, C or P, and the strike.
+        code:
+          - fn: randr.canonical.universe._common
+            from: out["underlying_id"]
+            to: out["exchange"] = venue
+        uses: [randr.canonical.universe.adapt_eurex, randr.canonical.universe.adapt_cboe, randr.canonical.universe.adapt_cme, randr.canonical.universe.adapt_nasdaq, randr.canonical.universe.load_reference]
+      - title: A change in any term opens a new version
+        in: One row per instrument and publication date, with the terms seen that day.
+        out: One row per version with a validity window; the current version is open-ended.
+        text: |
+          Terms can change after listing, for instance a contract adjustment. Each day's terms are hashed. A new hash, or a new instrument, starts a new version, which is valid from the first day it was seen to the last. The latest version has no end date.
+        math: |
+          \text{new version at } t \iff h(\text{terms}_t) \ne h(\text{terms}_{t-1})
+        code:
+          - fn: randr.canonical.universe.scd2
+      - title: Bonds come from the cleaned vendor reference
+        in: The vendor bond reference file, cleaned like any other feed.
+        out: Bond terms with coupon in decimals, dates, a day count of ACT/ACT ICMA and redemption of 100.
+        text: |
+          Static data is fat-fingered too, so the reference file goes through the same cleaner. A print that was dropped leaves a hole, which is filled with the same ticker's static value from the days before or after. The id is the issuer and the maturity date.
+        code:
+          - fn: randr.canonical.universe.build
+            from: b = cleaner.clean("bondfeed", "bond_reference")
+            to: terms["BOND"] = scd2(bw, bt)
+      - title: Status and the symbol map
+        in: All headers and the cross-reference rows with their first and last day seen.
+        out: Each instrument with first seen, last seen and a status of active, expired, matured or missing.
+        text: |
+          Expired means the expiry is before the last day of data; matured is the same for a bond. An instrument that its source still publishes for other contracts, but no longer for it, is missing. The cross-reference table keeps every vendor symbol with the days it was valid, so a symbol that is reused later points to the right contract on each date.
+        code:
+          - fn: randr.canonical.universe.build
+            from: xref = pd.concat(xrefs
+            to: inst = inst.sort_values
+      - title: Check, store, and register OTC trades
+        in: The built tables, and the book's OTC trades.
+        out: Stored tables, and the same registry extended with each trade as version 1.
+        text: |
+          Before anything is stored the universe is validated. Trades of the book enter later, one row per trade with the registry's terms. They are source book, valid from the day they are registered.
+        code:
+          - fn: randr.canonical.universe.validate
+          - fn: randr.canonical.universe.register_book
+        checks: [universe-unique-id, universe-types-in-registry, universe-terms-schema, universe-one-open-version, universe-underlying-exists, universe-xref-target-exists, universe-xref-no-overlap]
+
+  - id: conventions
+    walk: fold
+    title: Market conventions
+    gist: How a date becomes a time and an accrual, how a quote becomes dated cash flows, and which calendar, day count and payment lag each instrument uses.
+    inputs: []
+    steps:
+      - title: Calendars say which days are business days
+        in: A calendar code such as SE, TARGET, US, or a joint code such as SE+TARGET.
+        out: Whether a date is open, and a rule to move a date to an open one.
+        text: |
+          Each market has its own holidays: Sweden closes also on Midsummer Eve, Christmas Eve and New Year's Eve; TARGET on Good Friday, Easter Monday, 1 May and 25 and 26 December; the US follows the NYSE; the data vendors close only on Christmas Day and New Year's Day. A joint calendar is open only when every one of its calendars is open.
+        code:
+          - fn: randr.conventions.calendar.Calendars
+          - fn: randr.conventions.calendar._se
+        uses: [randr.conventions.calendar.joint, randr.conventions.calendar.calendar, randr.conventions.calendar.BusinessCalendar]
+        checks: [conventions-unknown-calendar]
+      - title: Rolling a date onto a business day
+        in: A date, a roll rule and a calendar.
+        out: The business day the date is moved to.
+        text: |
+          Following (F) moves forward, preceding (P) backward, unadjusted (U) not at all. Modified following (MF) moves forward unless that crosses into the next month, in which case it moves backward. Adding n business days steps one open day at a time.
+        math: |
+          \text{MF}(d) = \begin{cases} F(d) & \text{if } F(d) \text{ is in the month of } d \\ P(d) & \text{otherwise} \end{cases}
+        code:
+          - fn: randr.conventions.calendar.adjust
+          - fn: randr.conventions.calendar.BusinessCalendar.add
+      - title: Day counts turn two dates into a year fraction
+        in: Two dates and a basis.
+        out: The accrual fraction, and the curve time of each date.
+        text: |
+          ACT over 360 or 365 count the days. 30 over 360 treats each month as 30 days (a 31st counts as 30). ACT/ACT ICMA divides the days by the days of the whole coupon period times the frequency, so a regular coupon period is exactly one over the frequency. Every curve time, whatever the leg's own basis, is ACT/365F from the valuation date.
+        math: |
+          \text{ACT/360}:\ \frac{d_1-d_0}{360}, \qquad \text{30/360}:\ \frac{360\,\Delta y + 30\,\Delta m + (\min(D_1,30) - \min(D_0,30))}{360}
+
+          \text{ICMA}:\ \frac{d_1-d_0}{f\,\big(e_{\text{ref}}-s_{\text{ref}}\big)}, \qquad t(d) = \frac{d-d_0}{365}
+        code:
+          - fn: randr.conventions.daycount.yf
+          - fn: randr.conventions.daycount.times
+        checks: [conventions-icma-needs-reference, conventions-unknown-basis]
+      - title: Schedules run backward from maturity
+        in: A start, an end, a frequency in months and a roll rule.
+        out: The unadjusted period boundaries and the rolled ones, with a short first period if the tenor is not a whole number of periods.
+        text: |
+          Dates are generated from the end, $e - k\,m$ months for $k = 1, 2, \dots$, each counted from the end date and not from the date before it, so a 31st does not drift to the 28th. The part left over at the front is a short stub. A month addition clips to the last day of a short month.
+        math: |
+          d_k = e - k\,m \ \text{months}, \quad d_k > s; \qquad \text{periods} = (s,d_K),\dots,(d_1,e)
+        code:
+          - fn: randr.conventions.schedule.schedule
+            from: dates = [end]
+          - fn: randr.conventions.schedule.add_months
+        uses: [randr.conventions.schedule.Schedule, randr.conventions.schedule.tenor_end, randr.conventions.schedule.tenor_months]
+        checks: [conventions-bad-tenor, conventions-stub-short-front]
+      - title: Each quoted swap has its own conventions
+        in: A quote's tenor, a valuation date and the currency's swap conventions.
+        out: The accrual fractions and curve times of the fixed and floating legs.
+        text: |
+          An overnight swap starts two business days after the valuation date and pays two business days after each accrual end; below one year it is a single period. The SEK and EUR IBOR swaps pay the fixed leg annually on 30/360 and the floating leg on ACT/360, quarterly or semi-annually. The currency's calendar is SE, TARGET or US. These definitions are shared by the generator of the quotes and by the curve fit that inverts them.
+        code:
+          - fn: randr.conventions.instruments.swap_legs
+            from: cal = calendar(conv.calendar)
+        uses: [randr.conventions.instruments.SwapConv, randr.conventions.instruments.Leg, randr.conventions.instruments.SwapLegs]
+      - title: The par rate and a bond's cash flows
+        in: The legs and a curve; or a bond's terms and a date.
+        out: The swap's par rate; the bond's remaining payments, curve times and accrued interest.
+        text: |
+          The par rate is the floating leg's value over the fixed annuity. A bond's coupon dates are generated backward from maturity, with a short stub at the front from issue; each payment is rolled following on the currency calendar. The accrued interest is the part of the current coupon earned up to the valuation date, ACT/ACT ICMA. A coupon dated on the valuation date has been paid. The bond is valued on that day itself, with no settlement lag.
+        math: |
+          q = \frac{\sum_j \left(\dfrac{P(t^s_j)}{P(t^e_j)} - 1\right) P(t^p_j)}{\sum_k a_k\,P(t_k)}, \qquad \text{accrued} = c\,\mathrm{yf}_{\text{ICMA}}(s, d_0)
+        code:
+          - fn: randr.conventions.instruments.swap_par
+          - fn: randr.conventions.instruments.bond_flows
+            from: m = 12 // terms.freq
+          - fn: randr.conventions.instruments.irs_periods
+        uses: [randr.conventions.instruments.BondTerms, randr.conventions.instruments.BondFlows]
+
+  - id: book
+    title: The book and its path state
+    gist: The positions the system holds, their lots through time, the FX to SEK, and the path state (barrier knocks, realised variance, fixings, cash) that an instantaneous scenario holds fixed.
+    inputs: [clean-market, universe, conventions]
+    stored: [config/book.yaml]
+    steps:
+      - title: Positions are read against the registry
+        in: The book file, one entry per position with its type, currency, terms and lots.
+        out: A book of positions with dates as dates and lots sorted by date.
+        text: |
+          A position is a contract type of the registry (or an index holding) with its terms and its lots. Terms whose name ends in a date, or is the expiry, become dates. A new position is an edit to the file, and it has to give every required term of its type.
+        code:
+          - fn: randr.book.book.load_book
+          - fn: randr.book.book._terms
+        uses: [randr.book.book.Book, randr.book.book.Position]
+        checks: [book-terms-complete]
+      - title: Quantity is a sum of lots
+        in: A position and a date.
+        out: The quantity held on that date.
+        text: |
+          A lot is a quantity change on a date: the opening lot on the inception date, a scripted sale or purchase later. The quantity at $t$ is the sum of lots dated on or before $t$. It means index units, bond nominal, option contracts, or plus or minus one for an OTC trade.
+        math: |
+          q(t) = \sum_{\ell:\ d_\ell \le t} \Delta q_\ell
+        code:
+          - fn: randr.book.book.Position.qty
+      - title: Everything is converted to SEK
+        in: The day's FX mid rates and a currency.
+        out: SEK per unit of the currency.
+        text: |
+          The book reports in SEK. USD uses USDSEK. EUR uses EURSEK when quoted and otherwise the cross of EURUSD and USDSEK.
+        math: |
+          S^{\text{SEK}}_{\text{EUR}} = S_{\text{EURUSD}}\, S_{\text{USDSEK}}
+        code:
+          - fn: randr.book.fx.to_sek
+        checks: [book-fx-unknown-currency]
+      - title: Barrier knocks and realised variance
+        in: Daily index closes from each trade's start to the day (or its expiry).
+        out: For each barrier whether it has knocked, and for each variance or volatility swap the sum of squared log returns and the number of returns.
+        text: |
+          A barrier is knocked if any daily close from the trade date was at or beyond the barrier: at or below for a down barrier, at or above for an up barrier. Variance and volatility swaps accumulate squared daily log returns from the start date to the earlier of today and expiry. An instantaneous scenario cannot change these: they belong to the path that has already happened.
+        math: |
+          \text{knocked} = \mathbb 1\Big[\min_{u \le t} S_u \le B\Big], \qquad (\Sigma, n) = \Big(\sum_u r_u^2,\ \#r\Big), \quad r_u = \ln \frac{S_u}{S_{u-1}}
+        code:
+          - fn: randr.book.state.state
+            from: for p in book.of_type("BARRIER")
+            to: s.var[p.id]
+        uses: [randr.book.state.State]
+      - title: Cash is replayed from inception in native currencies
+        in: Opening balances, overnight rates (SWESTR, ESTR, SOFR), index trades, daily ex-dividends, coupons, IRS settlements, and option expiries.
+        out: Native-currency cash balances (SEK, EUR, USD) on the day.
+        text: |
+          CASH.SEK starts at the balance that makes the NAV what it is on the inception date; CASH.EUR and CASH.USD open at zero. Each calendar day interest accrues in each currency at its overnight rate (SWESTR, ESTR, SOFR) on ACT/360, then the day's native-currency flows are added: index lots after the first, daily index ex-dividend cash, bond coupons and redemptions, net IRS payments, and listed option expiry payoffs.
+        math: |
+          C_{d+1,c} = C_{d,c}\left(1 + \frac{r_{d,c}}{360}\right) + F_{d+1,c}
+        code:
+          - fn: randr.book.state._cash
+            from: "cash = {ccy:"
+          - fn: randr.book.state.period_flows
+        uses: [randr.book.state.ON, randr.book.state.position_flows, randr.book.state._flows_by_date]
+
+checks:
+  - id: clean-market-correction-applied
+    title: A later vendor print replaces the first one
+    kind: repair
+    tests: For each (value date, ticker, field) with more than one ingested print, the print ingested last is kept.
+    math: x_{\text{kept}} = x\big(\arg\max_i \text{ingested}_i\big)
+    tolerance: Exact key match, no tolerance; any later print wins.
+    on_fail: Not a failure. The row is marked corrected, its publication date is stored as revised, and the first print and the final value go to the fix log as applied_correction (unless the first-print build is running).
+    code:
+      fn: randr.canonical.market.Cleaner.clean
+      from: cur = rw.latest
+      to: "self.log(tag, corr"
+  - id: clean-market-holiday-republication
+    title: No print on a day the local market was closed
+    kind: drop
+    tests: In datasets whose holiday mode is stale, the local calendar of the row must be open on the value date.
+    math: \text{keep} \iff \text{open}(\text{cal}_{\text{local}}, d)
+    tolerance: Exact, from the calendar code (weekend or listed holiday). No numeric tolerance.
+    on_fail: The row is removed and logged as dropped_holiday_republication with its raw value.
+    code:
+      fn: randr.canonical.market.Cleaner.clean
+      from: if m.holiday_mode == "stale"
+      to: cur = cur[~closed]
+  - id: clean-market-spike-revert
+    title: Spike-and-revert prints are fat fingers
+    kind: drop
+    tests: A change that is large against the series' own scale and is undone by the next change.
+    math: |
+      \frac{|\Delta_t|}{\hat\sigma} > 12, \quad \operatorname{sign}\Delta_t = -\operatorname{sign}\Delta_{t+1}, \quad |\Delta_{t+1}| > \tfrac12|\Delta_t|
+    tolerance: Score above 12, scale floored at 0.2 per cent of the median level plus 1e-9, and at one tick capped at 1 per cent of the level; the next change reverses sign and is more than half as large.
+    on_fail: The print is dropped and logged as dropped_outlier with its value and the previous one.
+    code:
+      fn: randr.marketdata.raw.outliers
+      expect: ["z: float = 12.0", "2e-3 * level", "0.5 * d1.abs()"]
+  - id: clean-market-month-end-exempt
+    title: Month-end SOFR spikes are not tested
+    kind: gate
+    tests: For the SOFR fixing, the last business day of every month is excluded from the spike test, because the real overnight rate jumps then and comes back.
+    tolerance: The set of business days that are the last of their month, 2018 to 2032. Only the SOFR dataset uses it.
+    on_fail: Those dates are never flagged, so a real fat finger on a month end in SOFR would stay.
+    code:
+      fn: randr.canonical.market.Cleaner.clean
+      from: if skip_dates is not None
+      to: sel = sel[~sel.value_date.isin(skip_dates)]
+  - id: clean-market-nonpositive-vol
+    title: An implied vol must be positive
+    kind: drop
+    tests: Rows of field implied_vol with value at or below zero.
+    math: \sigma_{\text{imp}} > 0
+    tolerance: Strictly greater than zero, after the spike test.
+    on_fail: The row is dropped and logged as dropped_invalid.
+    code:
+      fn: randr.canonical.market.Cleaner.clean
+      from: if "implied_vol" in set(cur.field)
+      to: bad |= neg
+  - id: clean-market-nonfinite
+    title: Missing or infinite values are removed
+    kind: drop
+    tests: Any print whose value is NaN or infinite.
+    tolerance: Exact; np.isfinite.
+    on_fail: The row is removed. It is not written to the fix log, so this removal is silent.
+    code:
+      fn: randr.canonical.market.Cleaner.clean
+      from: bad = cur.value.isna()
+      to: bad = cur.value.isna() | ~np.isfinite(cur.value)
+  - id: clean-market-chain-butterfly
+    title: Option prices are convex in strike
+    kind: drop
+    tests: For three adjacent strikes of one chain, the price interpolated from the neighbours minus the price itself, and the signature of the neighbours' butterflies.
+    math: |
+      \text{fly} = w\,p_- + (1-w)\,p_+ - p \ge -\big(4\,\text{tick} + 0.03\,p\big)
+    tolerance: Four ticks plus 3 per cent of the price. A high print needs fly below minus the tolerance and neighbours' flies positive; a low print needs fly above the tolerance and both neighbours' flies below minus half of it.
+    on_fail: The settlement price (and its row) is dropped and logged as dropped_outlier, reason breaks strike monotonicity in its chain.
+    code:
+      fn: randr.canonical.market.chain_outliers
+      from: tol = 4 * x.tick_size + 0.03 * p
+      to: bad_p = high | low
+      expect: ["4 * x.tick_size + 0.03 * p"]
+  - id: clean-market-chain-ends
+    title: The ends of a chain must not break monotonicity badly
+    kind: drop
+    tests: The first and last strike of a chain, which have no butterfly. A call must not be dearer than its neighbour, a put not cheaper, and the gap must not be gross.
+    math: |
+      \left|p - p_{\text{nb}}\right| > \tfrac12 \max(|p_{\text{nb}}|,\ 10\,\text{tick})
+    tolerance: A gap above half of the neighbour's price (at least ten ticks) in the wrong direction.
+    on_fail: "Same as the butterfly: the price is dropped and logged."
+    code:
+      fn: randr.canonical.market.chain_outliers
+      from: call = x.cp == "C"
+      to: bad_p = bad_p | (end & wrong_way & gross)
+      expect: ["10 * x.tick_size"]
+  - id: clean-market-iv-off-smile
+    title: An implied vol stays near its neighbours
+    kind: drop
+    tests: Each exchange implied vol against the mean of the implied vols of the two adjacent strikes.
+    math: \left|\ln \frac{\sigma}{\bar\sigma_{\text{nb}}}\right| > \ln 1.5
+    tolerance: A factor of 1.5 either way.
+    on_fail: The implied vol is blanked (kept as missing); the settlement price stays. It is logged as dropped_outlier with reason off its smile, unless the price was dropped too.
+    code:
+      fn: randr.canonical.market.chain_outliers
+      from: iv = x.implied_vol
+      to: bad_iv = iv.notna()
+      expect: ["np.log(1.5)"]
+  - id: clean-market-future-spike
+    title: Futures are tested by time series
+    kind: drop
+    tests: The spike-and-revert test of the first check, applied to listed futures only, whose settlements do not form a chain.
+    tolerance: The same as the spike test (score above 12, reversal over half).
+    on_fail: The print is dropped and logged as dropped_outlier.
+    code:
+      fn: randr.canonical.market.build
+      from: fut = cur[cur.instrument_id.str.startswith("FUT.")]
+      to: cur = cur.drop(fo.index)
+  - id: clean-market-incomplete-row
+    title: A row must have its main value
+    kind: drop
+    tests: Index closes without a close, FX without a mid after filling it from bid and ask, bonds without a clean price or an accrued.
+    math: \text{mid} = \tfrac12(\text{bid} + \text{ask}) \ \text{when mid is missing}
+    tolerance: Exact; a missing value, no numeric tolerance.
+    on_fail: The row is dropped silently. It is not in the fix log.
+    code:
+      fn: randr.canonical.market.build
+      from: w = w.dropna(subset=["close"])
+      to: w = w.dropna(subset=["close"])
+  - id: clean-market-unmapped-id
+    title: Every row has a canonical id
+    kind: raise
+    tests: After the mapping through the cross-reference, no row of a table has a missing id.
+    tolerance: Zero rows without an id.
+    on_fail: The build raises a ValueError naming the table, the count and three example rows. Nothing is written.
+    code:
+      fn: randr.canonical.market.build
+      from: unmapped = df[idcol].isna()
+      to: raise ValueError
+  - id: clean-market-duplicate-key
+    title: One row per key
+    kind: repair
+    tests: Rows sharing the table's key, such as the same observation from two sources.
+    tolerance: Exact key match.
+    on_fail: The rows are sorted by key and the last is kept. Nothing is logged.
+    code:
+      fn: randr.canonical.market.build
+      from: key = list(TABLES[name]["key"])
+      to: out[name] = df.sort_values(key)
+  - id: clean-market-as-of-guard
+    title: Point-in-time reading only for tables that have a first print
+    kind: raise
+    tests: The table asked for as of a date is one of the tables a market snapshot reads.
+    tolerance: The name must be in the snapshot list (curve quotes, bonds, indices, FX, rate fixings, implied dividends, vol surface).
+    on_fail: A ValueError names the table and the allowed ones.
+    code:
+      fn: randr.canonical.market._as_of
+      from: if table not in SNAP
+      to: raise ValueError
+  - id: universe-unique-id
+    title: instrument_id is unique
+    kind: gate
+    tests: No two header rows have the same canonical id.
+    math: \#\{\text{rows with id } i\} = 1
+    tolerance: Zero duplicates.
+    on_fail: validate returns a message with the first five duplicated ids. The build script stores nothing while the list is not empty.
+    code:
+      fn: randr.canonical.universe.validate
+      from: if inst.instrument_id.duplicated().any()
+      to: errs.append(f"duplicate
+  - id: universe-types-in-registry
+    title: Every type is in the registry
+    kind: gate
+    tests: The type of each instrument is a key of the contract registry.
+    tolerance: The set of unknown types is empty.
+    on_fail: validate returns a message listing them.
+    code:
+      fn: randr.canonical.universe.validate
+      from: unknown = set(inst.type)
+      to: errs.append(f"types not in registry
+  - id: universe-terms-schema
+    title: Terms tables match the registry exactly
+    kind: gate
+    tests: Each terms table has all the registry's columns, and no required column has a null. Missing optional columns are added as empty.
+    tolerance: Zero missing required columns and zero nulls in them.
+    on_fail: coerce raises a ValueError naming the column; validate catches it and returns it as a message. A terms table with ids not in the header, or an instrument with other than one open version, is reported the same way.
+    code:
+      fn: randr.canonical.io.coerce
+      from: if t.name not in df
+      to: raise ValueError(f"required column {t.name} has
+  - id: universe-one-open-version
+    title: Exactly one open version per instrument
+    kind: gate
+    tests: In every terms table each instrument has one row with no end date.
+    math: "\\#\\{v : \\text{valid\\_to}_v = \\varnothing\\} = 1 \\ \\text{for every instrument}"
+    tolerance: Exactly one.
+    on_fail: validate returns a message naming the table.
+    code:
+      fn: randr.canonical.universe.validate
+      from: if df.groupby("instrument_id").valid_to
+      to: "errs.append(f\"{k}: every instrument"
+  - id: universe-underlying-exists
+    title: Every underlying is in the universe
+    kind: gate
+    tests: Each non-empty underlying_id of the header is itself an instrument.
+    tolerance: The set difference is empty.
+    on_fail: validate returns a message with up to five missing underlyings.
+    code:
+      fn: randr.canonical.universe.validate
+      from: ul = inst.underlying_id.dropna()
+      to: errs.append(f"underlyings not
+  - id: universe-xref-target-exists
+    title: Every cross-reference points at an instrument
+    kind: gate
+    tests: Each instrument_id in the cross-reference table is in the header.
+    tolerance: The set difference is empty.
+    on_fail: validate returns xref points at unknown instruments.
+    code:
+      fn: randr.canonical.universe.validate
+      from: x = u["xref"]
+      to: errs.append("xref points
+  - id: universe-xref-no-overlap
+    title: A reused symbol never maps to two instruments at once
+    kind: gate
+    tests: For a symbol of a source that maps to more than one instrument, the validity windows are in order and do not overlap.
+    math: \text{valid\_from}_{j+1} > \text{valid\_to}_j
+    tolerance: Strictly after, in dates. A window may not start on or before the previous one ends.
+    on_fail: validate returns a message naming the source and symbol.
+    code:
+      fn: randr.canonical.universe.validate
+      from: clash = x.groupby
+      to: maps to two instruments at once
+  - id: conventions-unknown-calendar
+    title: A calendar code must exist
+    kind: raise
+    tests: A simple code (SE, TARGET, US, VENDOR) must be a known one; a joint code is the union of known ones.
+    tolerance: The code must be one of the four, or joined from them with a plus.
+    on_fail: A KeyError for the unknown part is raised by the lookup.
+    code:
+      fn: randr.conventions.calendar.Calendars._closed
+  - id: conventions-icma-needs-reference
+    title: ACT/ACT ICMA needs its coupon period
+    kind: raise
+    tests: The reference period of the coupon must be passed whenever the basis is ACT/ACT ICMA.
+    tolerance: ref must not be None.
+    on_fail: A ValueError is raised.
+    code:
+      fn: randr.conventions.daycount.yf
+      from: if basis == "ACT/ACT ICMA"
+      to: (ref[1] - ref[0]).days)
+  - id: conventions-unknown-basis
+    title: The day count basis is known
+    kind: raise
+    tests: The basis string is one of ACT/360, ACT/365F, 30/360, ACT/ACT ICMA.
+    tolerance: Exact string match.
+    on_fail: A ValueError names the basis.
+    code:
+      fn: randr.conventions.daycount.yf
+      from: raise ValueError(f"unknown basis
+      to: raise ValueError(f"unknown basis
+  - id: conventions-bad-tenor
+    title: A tenor is a number and one of D, W, M, Y
+    kind: raise
+    tests: The tenor string matches digits followed by D, W, M or Y (case ignored).
+    math: '\mathrm{tenor} \in \{\, n\mathrm{D},\; n\mathrm{W},\; n\mathrm{M},\; n\mathrm{Y} \,\}, \quad n \in \mathbb{N}'
+    tolerance: Full match of the pattern.
+    on_fail: A ValueError says the tenor is bad.
+    code:
+      fn: randr.conventions.schedule._parse
+  - id: conventions-stub-short-front
+    title: Only a short front stub is built
+    kind: raise
+    tests: The stub rule requested of schedule.
+    tolerance: Must be short_front.
+    on_fail: A ValueError is raised.
+    code:
+      fn: randr.conventions.schedule.schedule
+      from: if stub != "short_front"
+      to: only short front stubs
+  - id: book-terms-complete
+    title: A position gives every required term of its type
+    kind: raise
+    tests: For a registry type that is not an index holding, each required term of the registry except the currency is present in the position's terms.
+    tolerance: The list of missing terms is empty.
+    on_fail: A ValueError names the type and the missing terms; the book does not load.
+    code:
+      fn: randr.book.book._terms
+      from: if code in TYPES
+      to: raise ValueError
+  - id: book-fx-unknown-currency
+    title: Only SEK, USD and EUR convert
+    kind: raise
+    tests: The currency asked for is one of those three, and the pair it needs is in the day's FX.
+    tolerance: Exact.
+    on_fail: A KeyError for the currency or for the missing pair.
+    code:
+      fn: randr.book.fx.to_sek
+      from: if ccy == "SEK"
+      to: raise KeyError(ccy)
+
+plumbing:
+  - ref: randr.canonical.docs
+    why: Renders the contract-universe reference page from the registry and the built tables; it makes text, not numbers.
+  - ref: randr.canonical.io.schema
+    why: Turns the registry's terms into an Arrow schema for writing; no calculation.
+  - ref: randr.canonical.io.write_table
+    why: Writes a table to parquet, one file or one file per year; no calculation.
+  - ref: randr.canonical.io.read_table
+    why: Reads a parquet table or partitioned directory with a filter; no calculation.
+  - ref: randr.canonical.market.write
+    why: Writes the canonical market tables, the fix log and the corrections to parquet; no calculation.
+  - ref: randr.canonical.universe.write
+    why: Writes the universe tables to parquet; no calculation.
+  - ref: randr.canonical.derived
+    why: The store of the daily-batch tables (data/derived) with a code hash that makes a table computed by other code stale; it stores and reads results made elsewhere and computes none.

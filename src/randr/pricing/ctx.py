@@ -13,3 +13,4 @@ class PricingContext:
     eta: float = 0.5                # SLV mixing: 0 is the pure local vol, 1 the full Heston part (set by hand, P2)
     bins: int = 60                  # equal-count bins for E[V | S] in the SLV calibration
     bergomi: object = None          # pricing.bergomi.Bergomi overriding the stored parameters (tests)
+    corr_bump: float = 0.0          # added to every off-diagonal basket correlation (the correlation sensitivity, part 7)

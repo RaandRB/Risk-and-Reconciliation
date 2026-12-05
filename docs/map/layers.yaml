@@ -1,0 +1,30 @@
+# The gallery: layers in order, outputs in order. An output's content is in the other docs/map/*.yaml files.
+layers:
+  - id: data
+    title: The market data
+    blurb: What the vendors send, and how it is cleaned into the data every model reads.
+    outputs: [synthetic-world, raw-feeds, clean-market, universe, conventions, book]
+  - id: curves
+    title: Curves and forwards
+    blurb: Discounting, projection and forward curves fitted to a day's quotes, and the day's market object.
+    outputs: [ois-curve, ibor-curve, bond-zspread, forwards, daily-market]
+  - id: surfaces
+    title: Volatility surfaces
+    blurb: Option quotes become a smooth, arbitrage-free surface the pricers can read at any strike and expiry.
+    outputs: [svi-smile, vol-grid, vol-surface, local-vol]
+  - id: prices
+    title: Prices and NAV
+    blurb: Every position of the book valued on the day's market, in its own currency and in SEK.
+    outputs: [price-bond, price-irs, price-option, price-barrier, price-varswap, price-volswap, price-basket, nav]
+  - id: scenarios
+    title: Scenarios
+    blurb: How history becomes a set of weighted shocks to the day's market.
+    outputs: [factor-panel, scenario-set, vol-scenarios, shocked-snapshot]
+  - id: risk
+    title: Risk
+    blurb: The book revalued in every scenario, and the numbers read from that.
+    outputs: [pnl-matrix, var-es, contributions, sensitivities, taylor-addon, backtest]
+  - id: explain
+    title: P&L explain
+    blurb: Daily NAV reconciliation and multi-period attribution across the window.
+    outputs: [explain-l1, carino-linking]

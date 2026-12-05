@@ -4,7 +4,7 @@
     uv run python scripts/build_curves_surfaces.py --recompute   # force the full computation (about 8 minutes)
 
 The models (curve fit, SVI-JW, vol grid and repair, EWMA/PCA/VaR) live in src/randr/{curves,surfaces,scenarios,risk}/
-and are tested in tests/; this script reads data/canonical, runs them and writes the page. Formulas are TeX, rendered by KaTeX. Styles: writeup.css + curves.css.
+and are tested in tests/; this script reads data/canonical, runs them and writes the page. Formulas are TeX, rendered by KaTeX. Styles and shell: randr.dashboard.style.
 """
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ import build_writeup as bw
 from randr.marketdata.smiles import SmileShapes
 from randr.conventions.instruments import SWAPS, swap_legs, swap_par
 from randr.canonical import derived
+from randr.dashboard import style
 from randr.curves.fit import fit_ois
 from randr.market import volgrid
 from randr.market.market import build_market
@@ -34,6 +35,7 @@ from randr.marketdata.truth import ois_truth
 from randr.surfaces.essvi import essvi_w, fit_essvi
 from randr.surfaces.svi import call_n, density_slice, quote_arb, svi_slice, svi_w
 from randr.surfaces.grid import GA, GB, GKM, GT, GX, I0, NK, NWING, WHI, WLO, WX
+from randr.risk import addon
 from randr.risk.measures import var_es
 from randr.scenarios.fhs import BLEND, FLOOR_Q, LAM, LOOK, NPC_MAX, STRESS_W, VAR_TARGET, ewma_sigma, filter_panel, pca, stress_window
 from randr.scenarios.vol import scenario_grid, vol_pca
@@ -491,7 +493,7 @@ def figures():
     pH = np.array([val(x) - V0 for x in np.exp(X0 + fsc[-L:] @ E.T).reshape(-1, *GKM.shape)])
     vH, eH = var_es(pH, np.full(L, 1 / L))
     gnode = np.array([(val(np.exp(X0 + 1e-4 * (np.arange(X0.size) == n)).reshape(W0.shape)) - V0) / 1e-4 for n in range(X0.size)])
-    res_add = float(-np.quantile(resd[-L:] @ gnode, 0.01))
+    res_add = float(addon.addon({uid: gnode}, {uid: pc.resid.iloc[-L:]}, pc.resid.index[-L:], 1, np.full(L, 1 / L), a=0.01))      # risk.addon: ES of the residual P&L at the page's level
     vol3 = np.sqrt(W0[1] / 0.25)
     tot = e99 + res_add
     # stability of the components: rolling 1000-day windows every 21 days against today's
@@ -1045,7 +1047,7 @@ def story(F, S):
             + 
             r"The components leave out " + f"{vs['res_share']:.1f}" + r"% of grid moves, and the put has exposure to them, so their effect is charged to first order. With \(g_n = \partial V/\partial X_n\) at \(W_0\) "
             r"(finite difference) and \(\varepsilon_d\) the part of the daily grid change outside the components:")
-        + eq(r"R = -\operatorname{quantile}_{1\%}\big(g^\top \varepsilon_d\big)_{d \in \text{last } L} ")
+        + eq(r"R = \operatorname{ES}_{1\%}\big(g^\top \varepsilon_d\big)_{d \in \text{last } L}\ \text{ (the worst 1\% of the days' residual P\&L, as the headline ES)} ")
         + P(f"\\(R\\) = €{vs['res_add']:,.0f}, and the charge is \\(\\text{{ES}} + R\\) = €{vs['es']:,.0f} + €{vs['res_add']:,.0f} = €{vs['tot']:,.0f}, "
             f"{vs['tot'] / abs(vs['V0']) * 100:.0f}% of the premium received. Two add-ons are not in it (V2.6, decision R2): one for fit error, and a minimum per short option, "
             "because a far out-of-the-money short option can score almost nothing in VaR and ES while carrying gap risk.")
@@ -1064,7 +1066,6 @@ TITLES = [("glance", "At a glance"), ("scen", "How a scenario is built"), ("rate
 
 
 def page(F, S):
-    css = (Path(__file__).parent / "writeup.css").read_text(encoding="utf-8") + (Path(__file__).parent / "curves.css").read_text(encoding="utf-8")
     body = story(F, S)
     nav = "".join(f'<a href="#{k}">{t}</a>' for k, t in TITLES)
     secs = "".join(f'<section id="{k}"><h2>{t}</h2>{body[k]}</section>' for k, t in TITLES)
@@ -1080,34 +1081,10 @@ def page(F, S):
     secs = re.sub(r'<a class="ref" href="#r(\d+)">\[\d+\]</a>', renum, secs)
     refs = "".join(f'<li id="r{i}">{html.escape(REFS[n - 1][0])}' + (f' <a href="{REFS[n - 1][1]}">Link</a>' if REFS[n - 1][1] else "") + "</li>" for i, n in enumerate(cited, 1))
     secs = secs[:secs.rindex("</section>")] + f'<h3 class="refs-h">References</h3><ol class="refs">{refs}</ol></section>'
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>Curves and surfaces</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&amp;display=swap">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"
-  onload="renderMathInElement(document.body, {{delimiters: [{{left: '\\\\[', right: '\\\\]', display: true}}, {{left: '\\\\(', right: '\\\\)', display: false}}], throwOnError: false}})"></script>
-<style>{css}</style>
-</head>
-<body>
-<main>
-<header class="top">
-  <h1>Curves and surfaces</h1>
-  <p class="lede">How the market objects are fitted to quotes, shocked for risk, and used in one worked VaR, with today's numbers ({T0:%d %b %Y}).</p>
-  <nav aria-label="On this page">{nav}</nav>
-</header>
-{secs}
-<footer><p>Generated by <code>scripts/build_curves_surfaces.py</code> from <code>data/canonical</code>. Companion page: <a href="how_it_works.html">how the synthetic market works</a>. Open choices: <a href="/#decisions">decisions board</a>.</p></footer>
-</main>
-</body>
-</html>"""
+    lede = f"How the market objects are fitted to quotes, shocked for risk, and used in one worked VaR, with today's numbers ({T0:%d %b %Y})."
+    foot = ('<p>Generated by <code>scripts/build_curves_surfaces.py</code> from <code>data/canonical</code>. Companion pages: <a href="how_it_works.html">how the synthetic market works</a>, '
+            '<a href="risk.html">the risk page</a>. Open choices: <a href="/#decisions">decisions board</a>.</p>')
+    return style.shell("Curves and surfaces", lede, nav, secs, foot)
 
 
 CACHE = Path("data/_cache/curves_figures.pkl")
@@ -1118,7 +1095,7 @@ def _compute_key():
     and the input data files. Hashing all of src/randr (not a hand-kept list) means a model change can never reuse stale figures."""
     src = Path(__file__).read_text(encoding="utf-8")
     h = hashlib.sha256(src[:src.index("# " + "-" * 66 + " content")].encode())
-    for f in sorted((Path(__file__).parents[1] / "src/randr").rglob("*.py")):
+    for f in sorted(p for p in (Path(__file__).parents[1] / "src/randr").rglob("*.py") if "dashboard" not in p.parts):   # page code (randr.dashboard) only renders; it never changes a figure
         h.update(f.read_bytes())
     h.update((Path(__file__).parent / "build_writeup.py").read_bytes())
     for f in sorted(p for d in (CANON, TRUTH) for p in d.rglob("*") if p.is_file()):

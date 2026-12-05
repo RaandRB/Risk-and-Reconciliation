@@ -1,0 +1,436 @@
+# Scenarios: factor panel, filtered historical simulation, the vol block and the shocked snapshot. OWNER: scenarios writer.
+outputs:
+  - id: factor-panel
+    title: Factor panel
+    gist: Every quantity a scenario moves, as one daily change per factor on one shared business-day calendar, each in the unit it is shocked in.
+    inputs: [clean-market, daily-market, ois-curve]
+    derivation:
+      from:
+        - id: clean-market
+          gives: "Cleaned daily quote tables of par rates $q$, equity spots $S$, implied dividends $D_y$, and FX rates $F$ in canonical decimal units."
+        - id: daily-market
+          gives: "Historical daily bond Z-spreads $z$ implied on each valuation date's fitted OIS curve."
+        - id: ois-curve
+          gives: "The OIS discount curve $\\mathrm{DF}(t)$ underlying the Z-spreads and par quote conventions."
+      steps:
+        - phase: "I. Assemble cleaned quotes and Z-spreads"
+          why: "We start from canonicalised daily market tables and the Z-spreads implied against each day's OIS curve so every risk factor is observed in its native quote space."
+          output: clean-market
+          include: [4, 6]
+        - output: daily-market
+          include: [3]
+        - phase: "II. Transform levels to shock units"
+          why: "Each factor is mapped to the additive unit in which scenarios move it—basis points for rates and spreads, log levels for spots, dividends, and FX crosses."
+          output: factor-panel
+          include: [1]
+        - phase: "III. Align to the union calendar and difference"
+          why: "To obtain synchronous daily changes across asynchronous markets, levels are carried forward within each factor's active life on the union calendar and differenced."
+          output: factor-panel
+          include: [2]
+    steps:
+      - title: Name each factor and read its level
+        in: The cleaned quote tables (par quotes, index closes, implied dividends, FX) and the stored bond Z-spreads.
+        out: A table of levels, date by factor, each column in its shock unit and NaN on the days the factor does not print.
+        text: |
+          A scenario is a vector of moves, so every moved quantity needs a name and a unit. The name carries the shock form: `par|curve|tenor` in basis points, `spot|index` and `fx|pair` as log changes, `div|index|year` as the log of the implied dividend points, and `z|bond` in basis points. Quotes are shocked, never zeros or prices, so the panel is built from the quotes the curves are fitted to.
+
+          Only two FX rates are factors, EURSEK and USDSEK, taken from the spot snapshot feed. EURUSD is not shocked on its own: it is derived from the other two, which keeps the triangle consistent in every scenario.
+        math: |
+          x^{\text{par}} = 10^{4}\, q, \qquad x^{\text{spot}} = \ln S, \qquad x^{\text{div}} = \ln D_y, \qquad x^{\text{fx}} = \ln F, \qquad x^{z} = 10^{4}\, z
+        code:
+          - fn: randr.scenarios.factors.levels
+        uses: [randr.scenarios.factors.ROOT, randr.scenarios.factors.BP, randr.scenarios.factors.FX_SHOCKED, randr.scenarios.factors.kind]
+        checks: [factor-panel-fx-source]
+      - title: Daily changes on the union calendar
+        in: The level table, with gaps where a factor is closed or does not yet exist.
+        out: One row per day that any factor printed, one change per factor, NaN outside the factor's life.
+        text: |
+          Factors print on different days: a bond is not yet issued, a market is shut. The calendar is the union of all print days. Within a factor's life its level is carried forward over a closed day, so the move of that day is zero and the next open day takes the whole move. Before the first print and after the last one the change is NaN, so a bond not yet issued or already redeemed carries no change at all.
+        math: |
+          \Delta x_{t} = \tilde x_{t} - \tilde x_{t-1}, \qquad \tilde x_t = x_{\tau(t)}, \quad \tau(t) = \text{last print day} \le t
+        code:
+          - fn: randr.scenarios.factors.changes
+          - fn: randr.scenarios.factors.factor_panel
+        checks: [factor-panel-carry-forward]
+  - id: scenario-set
+    title: Weighted scenario set
+    gist: A set of weighted block scenarios for the day, from the last 1000 days of history rescaled to today's volatility, plus a stress window at a fixed weight.
+    inputs: [factor-panel, vol-scenarios, daily-market]
+    derivation:
+      from:
+        - id: factor-panel
+          gives: "Synchronous daily factor changes $\\Delta x_t$ in shock units on the union business-day calendar."
+        - id: vol-scenarios
+          gives: "Daily PCA score factors $f_t = E^{\\top} \\Delta \\ln w_t$ compressing each index's log-variance surface."
+        - id: daily-market
+          gives: "Today's market snapshot and the historical ATM volatility series of INDEX.SX5E used to locate the stress window."
+      steps:
+        - phase: "I. Gather factor changes and vol scores"
+          why: "We combine the market factor changes with the volatility PCA score series so all risk factors share one historical panel."
+          output: factor-panel
+          include: [2]
+        - output: vol-scenarios
+          include: [3]
+        - phase: "II. Filter volatility and standardise history"
+          why: "An exponentially weighted variance recursion $\\sigma^2_{t+1} = \\lambda\\sigma^2_t + (1-\\lambda)\\Delta x_t^2$ rescales past moves into volatility-normalised innovations $z_t = \\Delta x_t / \\max(\\sigma_t, \\phi)$."
+          output: scenario-set
+          include: [1, 2]
+        - phase: "III. Select weighted ordinary and stress blocks"
+          why: "Consecutive day blocks preserve cross-factor dependence, blending the recent lookback window with the peak-volatility stress window at fixed weight $b$."
+          output: scenario-set
+          include: [3]
+        - phase: "IV. Replay blocks at today's volatility"
+          why: "Standardised block innovations are rescaled by today's volatility forecast $\\sigma_T$ (updated along multi-day paths) and assembled into the day's scenario set."
+          output: scenario-set
+          include: [4, 5]
+    steps:
+      - title: Forecast each factor's volatility
+        in: One factor's daily changes $\Delta x_t$.
+        out: A volatility forecast $\sigma_t$ for every day (using changes up to the day before) and the forecast $\sigma_T$ for tomorrow.
+        text: |
+          History is filtered because calm days and wild days are not equally likely to repeat: a 2 bp move means little in a quiet market and much in a nervous one. The yardstick is the exponentially weighted variance, which forgets old days at decay rate {{randr.scenarios.fhs.LAM}}. It starts from the mean square of the first {{randr.scenarios.fhs.WARM}} changes.
+        math: |
+          \sigma^2_{t+1} = \lambda\, \sigma^2_t + (1-\lambda)\, \Delta x_t^2, \qquad \sigma_0^2 = \overline{\Delta x^2}_{\text{first 60}}
+        code:
+          - fn: randr.scenarios.fhs.ewma_sigma
+        uses: [randr.scenarios.fhs.LAM, randr.scenarios.fhs.WARM]
+        checks: [scenario-set-missing-day]
+      - title: Rescale history to standardised moves
+        in: The change panel, the decay $\lambda$ and the floor quantile.
+        out: Standardised moves $z_t$ per factor and day, the forecast $\sigma_T$, and the floor of each factor.
+        text: |
+          Dividing each day's change by that day's forecast gives a move in units of volatility, which is comparable across calm and wild periods. A very quiet spell would make the divisor tiny and the standardised move huge, so the divisor is floored at the {{randr.scenarios.fhs.FLOOR_Q}} quantile of the volatility path over the last {{randr.scenarios.fhs.LOOK}} days. Each factor is filtered from its own first change.
+        math: |
+          z_t = \frac{\Delta x_t}{\max(\sigma_t,\ \phi)}, \qquad \phi = Q_{0.25}\big(\sigma_{T-999},\dots,\sigma_T\big)
+        code:
+          - fn: randr.scenarios.fhs.filter_panel
+        uses: [randr.scenarios.fhs.FLOOR_Q, randr.scenarios.fhs.LOOK]
+        checks: [scenario-set-sigma-floor, scenario-set-short-factor]
+      - title: Choose the blocks and their weights
+        in: The panel's dates, the horizon in days, and the stress window.
+        out: The start position of each overlapping block, its weight, and whether it belongs to the stress set.
+        text: |
+          A scenario is a block of consecutive days, so that all factors take the same days and keep their dependence. The ordinary set is every block starting in the last {{randr.scenarios.fhs.LOOK}} days whose end lies inside the data. The stress set is every block lying inside the stress window: the {{randr.scenarios.fhs.STRESS_W}} days ending where the rolling mean of the ATM vol is highest. The stress set takes weight {{randr.scenarios.fhs.BLEND}} in total, split equally, and the ordinary set the rest.
+
+          A one-day block is one day. The two sets can contain the same day when the stress window falls inside the lookback; such a day then appears twice, once in each set, and the weights add.
+        math: |
+          w_i = \frac{1-b}{N_f}\ \text{(ordinary block)}, \qquad w_j = \frac{b}{N_s}\ \text{(stress block)}, \qquad b = 0.25
+        code:
+          - fn: randr.scenarios.fhs.stress_window
+          - fn: randr.scenarios.fhs.scenario_blocks
+        uses: [randr.scenarios.fhs.STRESS_W, randr.scenarios.fhs.BLEND]
+        checks: [scenario-set-no-stress]
+      - title: Replay each block at today's volatility
+        in: The standardised moves, the starts and horizon, today's forecast $\sigma_T$ and the floor.
+        out: One vector of factor moves per block, in each factor's shock unit.
+        text: |
+          Each standardised day of a block is multiplied back by a volatility, but today's, not the historical one. For a multi-day block the volatility is rolled forward along the path the block itself implies, by the same exponential rule, so a block that starts with a big move is followed by a larger-volatility second day. The floor applies to the volatility used. A missing standardised move counts as zero.
+        math: |
+          \sigma_{1} = \sigma_T, \qquad \Delta x_j = z_{s+j}\,\max(\sigma_j, \phi), \qquad \sigma^2_{j+1} = \lambda \max(\sigma_j,\phi)^2 + (1-\lambda)\Delta x_j^2
+        code:
+          - fn: randr.scenarios.fhs.block_shock
+        uses: [randr.scenarios.shock.HORIZONS]
+      - title: Assemble the day's scenario set
+        in: A snapshot of the day.
+        out: A `Scenarios` object with the weights, the stress flags, the block dates, the moves and, for any block, the shocked snapshot.
+        text: |
+          The set is built from the factor panel joined to the vol-PCA scores of every index (see [[o:vol-scenarios]]), filtered once, and cut into blocks. The stress window is located from the ATM vol of INDEX.SX5E, and this one window is used for every factor. A block's unfiltered moves, the plain sum of its raw changes, are also kept for the plain historical set used where a path-dependent product needs it.
+        code:
+          - fn: randr.scenarios.shock.Scenarios.__init__
+          - fn: randr.scenarios.shock.Scenarios.plain_moves
+          - fn: randr.scenarios.shock.scenario_snapshots
+        uses: [randr.scenarios.shock.Scenarios, randr.scenarios.factors.factor_panel]
+      - title: A check on the filter, GARCH(1,1)
+        in: One factor's changes.
+        out: Fitted $\omega,\alpha,\beta$, tomorrow's volatility and the log-likelihood, for comparison with the exponentially weighted forecast.
+        text: |
+          The exponentially weighted forecast is what the scenarios use. A GARCH(1,1) fit is kept beside it as a diagnostic: it has the same recursion with a long-run level, and it shows whether the fixed decay is a poor description of a factor. The fit is on the changes scaled to unit variance, so every factor starts from the same point.
+        math: |
+          \sigma^2_{t+1} = \omega + \alpha\,\Delta x_t^2 + \beta\,\sigma^2_t, \qquad \ell = -\tfrac12 \sum_t \left(\ln \sigma_t^2 + \frac{\Delta x_t^2}{\sigma_t^2} + \ln 2\pi\right)
+        code:
+          - fn: randr.scenarios.garch.fit_garch11
+        checks: [scenario-set-garch-bounds]
+  - id: vol-scenarios
+    title: Volatility scenarios
+    gist: The stored vol grids of an index are compressed by PCA into a few score factors, and a score move is turned back into a shocked, arbitrage-free grid.
+    inputs: [vol-grid, factor-panel]
+    stored: [data/derived/vol_grid.parquet]
+    derivation:
+      from:
+        - id: vol-grid
+          gives: "Daily arbitrage-free total-variance grids $W_t$ on the fixed $5 \\times 25$ $(T, m)$ grid, together with the static no-arbitrage LP repair."
+        - id: factor-panel
+          gives: "The shared historical business-day calendar for aligning daily log-variance changes."
+      steps:
+        - phase: "I. Extract daily log-variance changes"
+          why: "Taking daily differences of $\\ln W_{t,n}$ on the fixed grid ensures shocks act multiplicatively and keep total variance positive."
+          output: vol-grid
+          include: [1, 5]
+        - output: vol-scenarios
+          include: [1]
+        - phase: "II. Decompose into principal components"
+          why: "Eigendecomposition of the 125-node covariance matrix $C = \\operatorname{Cov}(\\Delta \\ln w)$ isolates the dominant surface modes $E$ explaining at least 95\\% of variance."
+          output: vol-scenarios
+          include: [2, 3]
+        - phase: "III. Reconstruct and repair shocked grids"
+          why: "A score move $s$ shocks today's grid as $W_0 \\odot e^{E s}$, and any resulting static arbitrage is removed by the linear-programme repair."
+          output: vol-scenarios
+          include: [4]
+    steps:
+      - title: Daily changes of the log grid
+        in: The stored repaired total-variance grids $W$ of one index, 5 tenors by 25 nodes, one per day.
+        out: A matrix of daily changes of $\ln w$ with 125 columns.
+        text: |
+          The surface moves as a whole, and 125 numbers moving independently would be absurd. The thing that moves is the log of total variance at each fixed node, which is why a shock is a multiplier and never turns a variance negative.
+        math: |
+          \Delta \ln w_{t,n} = \ln W_{t,n} - \ln W_{t-1,n}, \qquad n = 1,\dots,125
+        code:
+          - fn: randr.scenarios.vol.vol_pca
+            from: g = derived.read
+            to: dX = np.diff
+      - title: Principal components and how many to keep
+        in: The last {{randr.scenarios.fhs.LOOK}} days of grid changes.
+        out: Loadings $E$ (125 by $k$) and the share of variance of every component.
+        text: |
+          The eigenvectors of the covariance of the changes are the common ways the surface moves (level, slope, term structure). Components are kept until they explain {{randr.scenarios.fhs.VAR_TARGET}} of the variance, and at most {{randr.scenarios.fhs.NPC_MAX}}. Each loading vector is signed so that its entries sum positive, which makes a positive score mean a rise in vol.
+        math: |
+          C = \operatorname{Cov}(\Delta \ln w), \qquad C\,e_j = \lambda_j e_j, \qquad k = \min\Big(8,\ \min\{m : \tfrac{\sum_{j\le m}\lambda_j}{\sum_j \lambda_j} \ge 0.95\}\Big)
+        code:
+          - fn: randr.scenarios.fhs.pca
+          - fn: randr.scenarios.fhs.n_components
+        uses: [randr.scenarios.fhs.VAR_TARGET, randr.scenarios.fhs.NPC_MAX]
+        checks: [vol-scenarios-component-rule]
+      - title: Scores become factors, the rest is the residual
+        in: The grid changes and the loadings $E$.
+        out: A `VolPCA` with the score levels as panel columns `vol|index|k`, the unexplained residual, and the last day's grid $W_0$.
+        text: |
+          The score of a day is the projection of that day's change on a loading vector. Scores join the factor panel as ordinary columns (their level is the running sum, zero on the first day), so they are filtered and replayed like any other factor. What the components do not carry is kept as a residual, for the add-on that prices the unexplained part ([[o:taylor-addon]]).
+        math: |
+          f_t = E^{\top}\,\Delta \ln w_t, \qquad r_t = \Delta \ln w_t - E f_t
+        code:
+          - fn: randr.scenarios.vol.vol_pca
+            from: E = E[:, :npc]
+            to: return VolPCA
+          - fn: randr.scenarios.vol.VolPCA
+      - title: A score move becomes a repaired grid
+        in: Today's grid $W_0$ and a log-variance shock $E s$ from a vector of score moves $s$.
+        out: The scenario grid and the largest vol change the repair made.
+        text: |
+          The shocked grid is today's grid times the exponential of the shock. Moving nodes independently can create calendar or butterfly arbitrage, so the grid is tested with the same test that the stored grids pass, and, if it fails, replaced by the nearest arbitrage-free grid: the linear programme that changes the call prices least, measured in vol. One pass can leave a hair of violation, so up to three passes are run. The size of the repair is returned so a caller can see how much was changed.
+        math: |
+          W = W_0 \odot e^{E s}, \qquad \text{repair size} = \max_n \left| \sqrt{W_n/T_n} - \sqrt{W^{\text{raw}}_n/T_n} \right|
+        code:
+          - fn: randr.scenarios.vol.scenario_grid
+        uses: [randr.surfaces.grid.grid_ok, randr.surfaces.grid.lp_repair]
+        checks: [vol-scenarios-grid-arbitrage]
+  - id: shocked-snapshot
+    title: Shocked snapshot
+    gist: The day's market quotes after one scenario's moves, ready to be refitted into a market. Quotes move, then curves, surfaces and bond prices follow.
+    inputs: [scenario-set, daily-market, ois-curve, vol-scenarios]
+    derivation:
+      from:
+        - id: scenario-set
+          gives: "The scenario move vector $\\Delta x$ for a chosen block and horizon."
+        - id: daily-market
+          gives: "Today's base market snapshot containing par quotes, spots, dividends, FX rates, vol grids, and bond Z-spreads."
+        - id: ois-curve
+          gives: "The OIS curve bootstrapper used to refit discount factors $\\mathrm{DF}'(t)$ from shocked par quotes."
+        - id: vol-scenarios
+          gives: "The PCA loadings $E$ and arbitrage-repair map turning vol-score moves into valid scenario grids $W'$."
+      steps:
+        - phase: "I. Select the scenario and shock market quotes"
+          why: "Each scenario row supplies factor moves that shift par quotes additively and spots, dividends, and FX crosses multiplicatively, while recomputing $\\mathrm{EURUSD}' = \\mathrm{EURSEK}' / \\mathrm{USDSEK}'$ to preserve the FX triangle."
+          output: scenario-set
+          include: [5]
+        - output: shocked-snapshot
+          include: [1, 2]
+        - phase: "II. Shock volatility grids"
+          why: "Volatility score moves are projected back onto the 125-node grid via $W_0 \\odot e^{Es}$ and repaired for static no-arbitrage."
+          output: vol-scenarios
+          include: [4]
+        - output: shocked-snapshot
+          include: [3]
+        - phase: "III. Refit curves and reprice bonds"
+          why: "Refitting the OIS curves to the shocked par quotes yields $\\mathrm{DF}'(t)$, from which each bond's shocked dirty price $P^{\\text{dirty}\\,\\prime} = \\sum_k c_k \\mathrm{DF}'(t_k) e^{-(z+\\Delta z)t_k}$ is computed."
+          output: ois-curve
+          include: [2, 4]
+        - output: shocked-snapshot
+          include: [4, 5]
+    steps:
+      - title: Move the quotes
+        in: A snapshot of the day and a vector of factor moves.
+        out: A snapshot whose par rates, spots, dividend points and FX are shocked.
+        text: |
+          Par quotes move by basis points, spots and dividend points are multiplied by the exponential of the log move, and FX likewise. Moving quotes, not zero rates or prices, means every curve, forward and surface is rebuilt by the same code that builds it on a normal day. A missing or NaN factor does not move, and a snapshot with no move at all is returned unchanged.
+        math: |
+          q' = q + 10^{-4}\,\Delta x^{\text{par}}, \qquad S' = S\,e^{\Delta x^{\text{spot}}}, \qquad D' = D\,e^{\Delta x^{\text{div}}}
+        code:
+          - fn: randr.scenarios.shock.shock
+            from: mv = {k
+            to: div = {u
+        uses: [randr.scenarios.shock.BP]
+        checks: [shocked-snapshot-skipped-moves]
+      - title: Keep the FX triangle
+        in: The shocked EURSEK and USDSEK.
+        out: EURUSD as their ratio.
+        text: |
+          EURUSD is never shocked on its own. It is recomputed from the two shocked crosses, so a scenario cannot break the triangle that cross-currency valuation relies on.
+        math: |
+          \mathrm{EURUSD}' = \frac{\mathrm{EURSEK}'}{\mathrm{USDSEK}'}
+        code:
+          - fn: randr.scenarios.shock.shock
+            from: fx = dict(snap.fx)
+            to: fx["FX.EURUSD"]
+      - title: Move the vol grid through the loadings
+        in: The vol-score moves of each index and its `VolPCA`.
+        out: A shocked, arbitrage-free grid per index.
+        text: |
+          Score moves are turned into a log-variance move by the loadings and applied to the stored grid by [[o:vol-scenarios]]. An index without a `VolPCA`, or with no score move, keeps its grid.
+        code:
+          - fn: randr.scenarios.shock.shock
+            from: vols = dict(snap.vols)
+            to: vols[u] = scenario_grid
+        checks: [shocked-snapshot-vol-index]
+      - title: Refit the curves, reprice the bonds
+        in: The shocked par quotes and the bond Z-spread moves.
+        out: Bond dirty prices on the shocked curves.
+        text: |
+          Bonds are quoted as prices, but the scenario moves their Z-spread. When any par quote or Z-spread moves, the OIS curves are refitted to the shocked quotes ([[o:ois-curve]]), and each bond's dirty price is the price on the shocked curve at today's Z-spread plus the Z-spread move. The market rebuilt from this snapshot therefore carries exactly that Z-spread.
+        math: |
+          P^{\text{dirty}\,\prime} = \sum_k c_k\, \mathrm{DF}'(t_k)\, e^{-(z + \Delta z)\,t_k}
+        code:
+          - fn: randr.scenarios.shock.shock
+            from: bonds = snap.bonds
+            to: return replace(out, bonds=bonds)
+      - title: Shock one scenario of the set
+        in: Block number $i$ of a scenario set, and a flag for the plain historical moves.
+        out: The snapshot shocked by that block.
+        text: |
+          The scenario set holds the moves; this step turns row $i$ into a named vector over the factors and shocks the day's snapshot. The flag selects the raw historical moves instead of the volatility-rescaled ones.
+        code:
+          - fn: randr.scenarios.shock.Scenarios.snapshot
+        uses: [randr.scenarios.shock.Scenarios.__len__]
+checks:
+  - id: factor-panel-fx-source
+    title: Only the spot snapshot feed sets the FX factors
+    kind: drop
+    tests: Rows of the FX table whose source is not the spot snapshot feed are not read.
+    math: \text{source} = \text{fxfeed/spot\_snapshot}
+    tolerance: Exact string match on the source column.
+    on_fail: Rows from other sources are dropped silently; a pair with no rows from this feed gives an empty column.
+    code:
+      fn: randr.scenarios.factors.levels
+      from: fx = fx[fx.source
+      to: fx = fx[fx.source
+      expect: ["fxfeed/spot_snapshot"]
+  - id: factor-panel-carry-forward
+    title: A factor is carried forward only inside its life
+    kind: repair
+    tests: A closed day is filled with the previous level, and days after the factor's last print are blanked again.
+    math: \tilde x_t = x_{\tau(t)}\ \text{for}\ t \le t_{\text{last}}, \qquad \tilde x_t = \text{NaN}\ \text{for}\ t > t_{\text{last}}
+    tolerance: Exact, by date. The first print is not back-filled.
+    on_fail: Nothing raises. The change on a closed day is zero and the next printing day carries both days' move; a redeemed bond has no change after its last day.
+    code:
+      fn: randr.scenarios.factors.changes
+      from: last = lv.apply
+      to: return filled.diff
+  - id: scenario-set-missing-day
+    title: A missing change leaves the variance unchanged
+    kind: repair
+    tests: A change that is not finite does not feed the volatility recursion.
+    math: \sigma^2_{t+1} = \sigma^2_t \ \text{if}\ \Delta x_t\ \text{is not finite}
+    tolerance: A finite test on each change, no numeric threshold.
+    on_fail: Nothing raises; the forecast simply carries over the day.
+    code:
+      fn: randr.scenarios.fhs.ewma_sigma
+      from: for i, d in enumerate
+      to: s2[i + 1]
+  - id: scenario-set-sigma-floor
+    title: Volatility floor
+    kind: repair
+    tests: The divisor of a standardised move is never below a low quantile of the factor's own recent volatility.
+    math: \sigma_t^{\text{used}} = \max(\sigma_t, \phi), \qquad \phi = Q_{0.25}(\sigma_{T-999..T})
+    tolerance: Floor quantile {{randr.scenarios.fhs.FLOOR_Q}} over the last {{randr.scenarios.fhs.LOOK}} days of the volatility path.
+    on_fail: Nothing raises. A standardised move after a very quiet spell is smaller than the raw ratio would be, and the replay at today's volatility uses the same floor.
+    code:
+      fn: randr.scenarios.fhs.filter_panel
+      from: flo[c] = np.quantile
+      to: z[c] = (s / np.maximum
+  - id: scenario-set-short-factor
+    title: A factor with fewer than two changes is not filtered
+    kind: drop
+    tests: A column with fewer than two non-missing changes cannot give a volatility forecast.
+    math: n_c < 2 \Rightarrow z_c = \text{NaN}
+    tolerance: Fewer than 2 observed changes.
+    on_fail: The column stays NaN, its forecast and floor stay NaN, and a block replays that factor as a zero move (a missing value is read as 0).
+    code:
+      fn: randr.scenarios.fhs.filter_panel
+      from: s = dx[c].dropna()
+      to: continue
+  - id: scenario-set-no-stress
+    title: No stress window means no stress blocks
+    kind: flag
+    tests: When the stress window is None the stress set is empty and the ordinary set takes the whole weight.
+    math: w_i = \frac{1}{N_f}\ \text{if}\ N_s = 0
+    tolerance: Stress argument is None, or the window holds no start.
+    on_fail: Nothing raises; weights still sum to one.
+    code:
+      fn: randr.scenarios.fhs.scenario_blocks
+      from: n = len(dates)
+      to: return starts, w
+  - id: scenario-set-garch-bounds
+    title: GARCH parameters kept stationary and positive
+    kind: gate
+    tests: The likelihood is made huge outside the stationary region, so the optimiser stays inside it.
+    math: \omega > 0,\quad \alpha \ge 0,\quad \beta \ge 0,\quad \alpha + \beta < 0.9999
+    tolerance: Persistence below 0.9999; penalty value 1e10.
+    on_fail: The optimiser sees a very bad likelihood and moves away. Nothing raises, and non-finite changes are removed before the fit.
+    code:
+      fn: randr.scenarios.garch.fit_garch11
+      from: def nll(p)
+      to: return 0.5
+      expect: ["0.9999", "1e10"]
+  - id: vol-scenarios-component-rule
+    title: Number of components
+    kind: gate
+    tests: The cumulative explained variance must reach the target, but the count is capped.
+    math: 'k = \min\big(8,\ 1 + \#\{m : \textstyle\sum_{j\le m} v_j < 0.95\}\big)'
+    tolerance: Target {{randr.scenarios.fhs.VAR_TARGET}} (with a 1e-12 allowance), at most {{randr.scenarios.fhs.NPC_MAX}} components.
+    on_fail: When 8 components explain less than the target, the remaining variance stays in the residual that the add-on prices.
+    code:
+      fn: randr.scenarios.fhs.n_components
+      expect: ["VAR_TARGET - 1e-12"]
+  - id: vol-scenarios-grid-arbitrage
+    title: Shocked grid must be free of arbitrage
+    kind: repair
+    tests: The shocked grid of undiscounted call prices must satisfy every calendar, butterfly and bound constraint of the grid.
+    math: A\,c \le b + \varepsilon, \qquad \varepsilon = 10^{-10}
+    tolerance: Violation at most 1e-10 on every row. At most 3 repair passes.
+    on_fail: The grid is replaced by the linear-programme repair (smallest change in vol terms); the size of the vol change is returned. After 3 passes the last grid is used even if it still fails.
+    code:
+      fn: randr.scenarios.vol.scenario_grid
+      from: raw = W0
+      to: return W, float
+      expect: ["range(3)", "grid_ok"]
+  - id: shocked-snapshot-skipped-moves
+    title: Missing, zero or non-finite moves are ignored
+    kind: drop
+    tests: Only finite non-zero moves are applied.
+    math: \Delta x_f \ne 0 \ \wedge\ \Delta x_f \in \mathbb{R}
+    tolerance: Finite and not exactly zero.
+    on_fail: The factor does not move; with no move left the same snapshot is returned and nothing is refitted.
+    code:
+      fn: randr.scenarios.shock.shock
+      from: mv = {k
+      to: return snap
+  - id: shocked-snapshot-vol-index
+    title: Vol move only where there is a grid and a PCA
+    kind: drop
+    tests: A PCA for an index with no grid in the snapshot is not applied, and a zero score vector leaves the grid.
+    math: s = 0 \Rightarrow W' = W
+    tolerance: Index in the snapshot's grids, and any score non-zero.
+    on_fail: The grid is kept as it is. Nothing raises.
+    code:
+      fn: randr.scenarios.shock.shock
+      from: for u, pc in
+      to: vols[u] = scenario_grid

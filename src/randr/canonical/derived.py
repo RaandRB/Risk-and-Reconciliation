@@ -23,6 +23,21 @@ SRC = Path(__file__).resolve().parents[1]                 # src/randr
 # checks this against the import graph). A new table with a narrower closure lists only that.
 _MODEL = ("conventions", "curves", "forwards", "market", "surfaces")
 DEPS: dict[str, tuple[str, ...]] = {t: _MODEL for t in ("curves", "zspread", "svi_jw", "vol_grid", "vol_checks")}
+# The risk tables depend on everything the revaluation runs (risk.reval imports pricing, scenarios, book and the model packages).
+# An entry is a package, or one file of a package ("risk/reval.py"): the P&L matrix depends on the engine, not on the measures read from it.
+_RISK = _MODEL + ("book", "pricing", "scenarios", "risk/reval.py")
+DEPS.update({t: _RISK for t in ("pnl", "base")})
+DEPS["sens"] = _RISK + ("risk/sensitivities.py",)
+DEPS.update({t: _RISK + ("risk/backtest.py", "risk/measures.py") for t in ("backtest", "backtest_factor", "backtest_smoke")})       # the daily backtest rows and the per-factor exceptions
+DEPS["explain_l1"] = _MODEL + ("book", "pricing", "explain/l1.py", "explain/linking.py")
+BATCH = ("curves", "zspread", "svi_jw", "vol_grid", "vol_checks")
+# Files outside src/randr that change a table without a code change: the locked environment, the stored inputs, the config the pricers and
+# the book read. A directory is every file under it; the risk tables also read the batch tables (their bytes, not their key).
+_ENV = ("uv.lock",)
+INPUTS: dict[str, tuple[str, ...]] = {t: _ENV + ("data/canonical/market", "data/canonical/universe") for t in BATCH}
+_RISK_IN = _ENV + ("config/params.yaml", "config/book.yaml", "config/book_rules.yaml") + tuple(f"data/derived/{t}.parquet" for t in BATCH)
+INPUTS.update({t: _RISK_IN for t in ("pnl", "base", "sens", "backtest", "backtest_factor", "backtest_smoke", "explain_l1")})
+REPO = SRC.parents[1]
 
 
 class Stale(RuntimeError):
@@ -32,8 +47,14 @@ class Stale(RuntimeError):
 @lru_cache(maxsize=None)
 def code_key(table: str) -> str:
     h = hashlib.sha256()
+    for item in sorted(INPUTS.get(table, ())):
+        pth = REPO / item
+        for f in sorted(pth.rglob("*") if pth.is_dir() else [pth]):
+            if f.is_file():
+                h.update(f.relative_to(REPO).as_posix().encode())
+                h.update(f.read_bytes())
     for pkg in sorted(DEPS[table]):
-        for f in sorted((SRC / pkg).rglob("*.py")):
+        for f in sorted([SRC / pkg] if pkg.endswith(".py") else (SRC / pkg).rglob("*.py")):
             h.update(f.relative_to(SRC).as_posix().encode())
             h.update(f.read_bytes())
     return h.hexdigest()[:16]

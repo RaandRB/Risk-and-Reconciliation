@@ -1,0 +1,414 @@
+# The synthetic world and what the mock vendors publish of it. OWNER: market data writer.
+outputs:
+  - id: synthetic-world
+    walk: entry
+    title: The synthetic world
+    gist: A simulated market (index spots and variance, policy rates and curves, FX, government bonds, listed contracts) from which every vendor quote is derived. It is the hidden truth the rest of the system tries to recover.
+    inputs: []
+    stored: [data/_generator_truth, config/real_smiles/spx_smiles.parquet]
+    steps:
+      - title: Draw the parameters once
+        in: The ranges in the generator configuration, each written as a pair $[lo, hi]$, and a seeded random generator.
+        out: One fixed value for every parameter (mean reversions, vols, correlations, spreads, starting levels).
+        text: |
+          The world needs hundreds of numbers, and none should be tuned by hand to flatter a model. Each range is drawn once, uniformly, from the seeded generator, so the same seed always gives the same world and the true values are known afterwards.
+
+          Anything that is not a pair of numbers (a name, a date, a single number) is kept as written, and dictionaries are drawn key by key.
+        math: |
+          \theta_j \sim \mathcal{U}(lo_j, hi_j), \qquad \text{drawn once per parameter}
+        code:
+          - fn: randr.marketdata.params.draw
+      - title: Equity spots with two-factor variance and jumps
+        in: Starting spot, median vol, vol of vol, equity risk premium and dividend yield per index, and the shared Bergomi constants.
+        out: A daily path of spot, instantaneous variance, the two variance factors, dividend points and jumps for SX5E, SPX and OMXS30.
+        text: |
+          Variance is driven by two Ornstein-Uhlenbeck factors, one fast and one slow, which gives a variance that mean-reverts quickly after a shock but also carries a slow regime. The variance level is the exponential of the weighted factors, scaled so that its median is the index's median vol squared. Factor shocks are partly common to all indices.
+
+          Spot gets a diffusion correlated negatively with variance (the leverage effect), plus crash jumps. The jump intensity grows with variance relative to its median and the ratio is capped at four, so crashes cluster in turbulent periods, and a jump also kicks the fast factor up. The compensator keeps the jump out of the expected return. Dividends are paid continuously: each day the index gives up the fraction $1 - e^{-q\,dt}$ of its value, which is recorded as dividend points.
+
+          The daily step $dt$ is one trading day. A stress number between 0 and 1, the log of the variance ratio scaled by $\ln 2.5$, is stored for each day and drives correlations, rates and spreads later.
+        math: |
+          v_t = \xi_0 \exp\!\Big(\nu\alpha\big((1-\theta)X^1_t + \theta X^2_t\big) - \tfrac12 \nu^2\alpha^2 V_s\Big)
+
+          X^i_{t+dt} = X^i_t e^{-\kappa_i dt} + \sqrt{\tfrac{1 - e^{-2\kappa_i dt}}{2\kappa_i}}\; z_i
+
+          \ln\frac{S^{cum}_{t+dt}}{S_t} = \big(\mu - \tfrac12 v_t - \lambda\bar k\big)dt + \sqrt{v_t\,dt}\; z^S + J, \qquad S_{t+dt} = S^{cum}_{t+dt}\,e^{-q\,dt}
+
+          \lambda = \lambda_0 \min\!\big(v_t / v_{med},\, 4\big)^{3/2}, \qquad \text{stress}_t = \mathrm{clip}\!\Big(\frac{\ln(v_t/v_{med})}{\ln 2.5},\,0,\,1\Big)
+        code:
+          - fn: randr.marketdata.simulate.simulate
+            from: e = p["equity"]
+            to: kbar = np.exp(e["jump_mean"]
+            expect: ['alpha = 1 / np.sqrt', 'stress[t] = np.clip(np.log(max(rel, 1e-9)) / np.log(2.5), 0, 1)']
+            note: The shared constants. alpha scales the weighted factors to unit variance; xi0 makes the median variance equal to the index's median vol squared.
+          - fn: randr.marketdata.simulate.simulate
+            from: 'for t in range(n):'
+            to: X[:, 0] += e["jump_vol_kick"]
+            expect: ['min(rel, 4.0) ** 1.5']
+            note: One day. Variance and stress are read off the current factors, then spot, dividends and the next factors are stepped.
+        uses: [randr.marketdata.simulate.World, randr.marketdata.simulate.World.fwd_variance]
+      - title: Policy rates, overnight rates and the OIS curve
+        in: The slowly moving neutral rate, the stress path from the equity step, the meeting calendar of each central bank, and the Nelson-Siegel level and curvature factors.
+        out: For each currency a daily policy rate, an overnight rate, and the three Nelson-Siegel factors that define the true OIS zero curve.
+        text: |
+          Each central bank meets on its own fixed calendar. At a meeting it compares its neutral rate (a mean-reverting macro factor, pushed down by persistent stress) with the current policy rate. A gap is only acted on if it exceeds a hurdle, with a smooth probability, and reversing the last move needs a much larger gap, so rates move in steps and trend rather than jitter. Step sizes are 25, 50 or 75 basis points depending on the gap, and each move takes effect a fixed number of days after the meeting.
+
+          The OIS zero curve each day is Nelson-Siegel. Its long end is the neutral rate plus a term premium and a mean-reverting level factor, and its short end is pinned to the policy rate plus the overnight spread, so the curve starts where the overnight market is. The curvature factor is a separate mean-reverting factor. The true curve has an exact formula, which is what lets the curve fit be checked against truth.
+        math: |
+          \mathrm{gap} = r^{neutral} - r^{policy}, \qquad P(\mathrm{move}) = \frac{1}{1 + e^{-(|\mathrm{gap}| - h)/0.0008}}, \quad h = 0.0030 \text{ or } 0.0075 \text{ if reversing}
+
+          z(\tau) = \beta_0 + \beta_1\,\frac{1 - e^{-\tau/\lambda}}{\tau/\lambda} + \beta_2\Big(\frac{1 - e^{-\tau/\lambda}}{\tau/\lambda} - e^{-\tau/\lambda}\Big)
+
+          \beta_1 = (r^{policy} + s^{on}) - \beta_0, \qquad P(0,\tau) = e^{-z(\tau)\,\tau}
+        code:
+          - fn: randr.marketdata.simulate.simulate
+            from: slow_stress = pd.Series(stress)
+            to: cur, pending = cur_after, {}
+            expect: ['hurdle = 0.0075 if reversal else 0.0030', 'prob = 1 / (1 + np.exp(-(a - hurdle) / 0.0008))', 'step = 0.0075 if a > 0.02 else 0.005 if a > 0.01 else 0.0025']
+            note: The decision at one meeting. A move needs a gap over 0.125 percentage points as well as the probability draw.
+          - fn: randr.marketdata.simulate.simulate
+            from: b0 = cp["neutral"]
+            to: b0=b0, b1=b1, b2=b2), index=dates)
+            note: The three factors of the day's true curve.
+          - fn: randr.marketdata.simulate.ns_zero
+        checks: [synthetic-world-policy-floor]
+        uses: [randr.marketdata.simulate.TruthCurve, randr.marketdata.simulate.World.ois_zero, randr.marketdata.simulate.World.ois_curve]
+      - title: Swap spreads, IBOR basis and government bonds
+        in: The day's true OIS curve, spread and basis nodes drawn around base levels, and the stress path.
+        out: A government zero curve, an IBOR projection basis, and a daily clean, accrued and dirty price for each synthetic bond.
+        text: |
+          Government yields sit below OIS by a swap spread that is specified at a few tenors and moves as a mean-reverting noise around its base, widening by 8 basis points in full stress. The IBOR basis, the extra rate of IBOR over OIS, is built the same way, scaled up in stress and never allowed below 1 basis point. Between tenors both are linear, flat beyond the ends.
+
+          A bond is priced by discounting its real coupon flows on the government curve, plus a small mean-reverting richness that gives each issue its own idiosyncratic spread. Coupon flows and accrued interest come from the conventions package, so the generator and the pricer count days the same way.
+        math: |
+          z^{gov}(\tau) = z^{OIS}(\tau) - s(\tau)/10^4, \qquad s(\tau) = \mathrm{interp}\big(\text{spread nodes}\big)
+
+          P^{dirty} = \sum_k c_k\, e^{-z^{gov}(t_k)\,t_k}\; e^{-\rho\, t_k}, \qquad P^{clean} = P^{dirty} - \mathrm{accrued}
+        code:
+          - fn: randr.marketdata.simulate.simulate
+            from: sp = r["swap_spread_bp"][ccy]
+            to: w.basis_nodes[ccy] = (tn, np.maximum(base[None, :] * mult[:, None] + noise, 1.0))
+            expect: ['8.0 * stress[:, None]']
+          - fn: randr.marketdata.simulate._bond_prices
+          - fn: randr.marketdata.simulate.interp_nodes
+        uses: [randr.marketdata.simulate.World.govt_curve, randr.marketdata.simulate.World.govt_zero, randr.marketdata.simulate.World.basis_at, randr.marketdata.simulate.World.ibor_basis]
+        checks: [synthetic-world-basis-floor]
+      - title: FX and implied dividends
+        in: Starting FX levels, volatilities, correlation with equity, the stress path and the equity jumps.
+        out: Daily EURSEK, EURUSD and the derived USDSEK, and for each index an annual dividend-points term structure.
+        text: |
+          FX volatility rises with the equity variance ratio, so FX gets more volatile when equity does. Each pair is correlated with the average equity shock, and equity crash jumps feed into the SEK cross (SEK weakens in a crash) and, more weakly, into EURUSD. The log level mean-reverts weakly to its start. USDSEK is not simulated: it is the cross EURSEK over EURUSD, so the three quotes are consistent by construction.
+
+          Implied dividends are the index's dividend yield times spot, with a slowly drifting noise and a small step up for each further year.
+        math: |
+          \sigma_t = \sigma_{fx}\,(v_t / v_{med})^{\beta}, \qquad x_{t+dt} = x_t e^{-0.35\,dt} + \sigma_t\sqrt{dt}\,z - \beta_J\,J^{total}_t
+
+          \mathrm{USDSEK} = \mathrm{EURSEK} / \mathrm{EURUSD}, \qquad D^{implied}_{h} = S\, q\, e^{\,n_t + 0.03\,h}
+        code:
+          - fn: randr.marketdata.simulate.simulate
+            from: f = p["fx"]
+            to: w.fx["USDSEK"] = w.fx.EURSEK / w.fx.EURUSD
+          - fn: randr.marketdata.simulate.simulate
+            from: zd = rng.standard_normal((n, m))
+            to: w.implied_divs = pd.concat(rows, ignore_index=True)
+      - title: ATM level from the variance, shape from real smiles
+        in: The Bergomi forward variance curve of each index and a library of real SPX option smiles.
+        out: For each day, index and expiry the ATM total variance $\theta(T)$, and a function that gives total variance $w(k,T)$ at any log-moneyness.
+        text: |
+          The ATM level is the model-consistent one: the forward variance curve integrated to the expiry, times a variance risk premium (implied variance is above expected variance). That ties implied vol to the same variance process that drives spot.
+
+          The shape around the ATM level is taken from real, out-of-the-money SPX quotes. Synthetic day $i$ uses the real SPX day $i$ counted from the end, so day-on-day changes of the smile are real changes. Shapes are stored in standard deviations, $y = k/\sqrt{\theta}$, so any index gets the same smile, narrower or wider in strike with its own ATM level. Between quoted points the shape is linear. Outside the quoted range it continues with the slope of the outer {{randr.marketdata.smiles.EDGE}} standard deviations, with the slope held inside the Lee bound for total variance so the wings cannot cross the no-arbitrage limit. Between expiries it is linear in $T$.
+        math: |
+          \theta(T) = \mathrm{vrp}\int_0^T \xi_t(u)\,du, \qquad \xi_t(t+\tau) = \xi_0 \exp\!\Big(\nu\alpha\big((1-\theta_w)e^{-k_1\tau}X^1 + \theta_w e^{-k_2\tau}X^2\big) - \tfrac12\nu^2\alpha^2 \mathrm{Var}(\tau)\Big)
+
+          s_e(y) = \frac{w_e(y\sqrt{\theta_e})}{\theta_e}, \qquad w(k,T) = \theta(T)\; s\!\Big(\frac{k}{\sqrt{\theta(T)}};\,T\Big)
+        code:
+          - fn: randr.marketdata.simulate.simulate
+            from: vs = p["vol_surface"]
+            to: w.shapes = SmileShapes(n)
+          - fn: randr.marketdata.smiles._slice_s
+            expect: ['np.clip', '2 / rt']
+          - fn: randr.marketdata.smiles.SmileShapes.shape
+          - fn: randr.marketdata.smiles.SmileShapes.__init__
+        uses: [randr.marketdata.simulate.World.fwd_variance, randr.marketdata.smiles.SmileShapes, randr.marketdata.smiles.SmileShapes.w, randr.marketdata.smiles.SmileShapes.vol, randr.marketdata.simulate.smile_vol]
+        checks: [synthetic-world-smile-library-length, synthetic-world-smile-wing-slope]
+      - title: Listed contracts that age
+        in: The simulated spot, rates, dividend yields and ATM variance, the exchanges' expiry rules and strike steps.
+        out: A calendar of listed option and future contracts, and a daily settlement price (and implied vol) for each contract while it lives.
+        text: |
+          The vendor surface is a constant-maturity grid, where "1M 100%" is a different option every day. Exchanges instead list fixed contracts. Each product expires on the third Friday (moved back to the previous trading day on a holiday). A new expiry is listed {{randr.marketdata.listed.OPT_MONTHLY_AHEAD}} expiries ahead for monthly options, {{randr.marketdata.listed.OPT_QUARTERLY_AHEAD}} months ahead for quarterly options, and {{randr.marketdata.listed.FUT_QUARTERLY_AHEAD}} months ahead for futures. Strikes follow spot on a fixed step within a band that widens with maturity, are added and never removed, and each contract lives until it settles at intrinsic value.
+
+          Prices come from the same world as the vendor surface. Variance at a contract's own remaining time is interpolated from the ATM grid, the real smile shape gives the vol at its strike, a small noise is added, and the Black formula on the forward gives the price, rounded to the exchange tick. Futures settle at the forward with a small noise, and at expiry at spot.
+        math: |
+          F = S\,e^{(r - q)T}, \qquad k = \ln\frac{K}{F}, \qquad d_1 = \frac{-k + \tfrac12 \sigma^2 T}{\sigma\sqrt{T}}
+
+          C = e^{-rT}\big(F\,N(d_1) - K\,N(d_1 - \sigma\sqrt{T})\big), \qquad P = C - e^{-rT}(F - K)
+        code:
+          - fn: randr.marketdata.listed.build_listings
+          - fn: randr.marketdata.listed.settlements
+            from: theta = _theta_at
+            to: settle = np.where(expiring, settle, np.maximum(settle, p.opt_tick))
+            expect: ['rng.normal(0, 0.0015, iv.shape)']
+          - fn: randr.marketdata.listed._theta_at
+        uses: [randr.marketdata.listed.Product, randr.marketdata.listed.Listings, randr.marketdata.listed.listings, randr.marketdata.listed.strike_half_width, randr.marketdata.listed.third_friday, randr.marketdata.listed.monthly_expiries]
+        checks: [synthetic-world-tick-floor, synthetic-world-iv-publication]
+
+  - id: raw-feeds
+    walk: entry
+    title: The raw vendor feeds
+    gist: What each mock vendor publishes of the synthetic world, in its own tickers, units and publication timing, with real-world defects, and the files the ingester writes without changing a value.
+    inputs: [synthetic-world]
+    stored: [data/raw]
+    steps:
+      - title: Each vendor quotes the world in its own units
+        in: The true world of one date and the vendor's convention (percent, vol points, price per 100, index points, FX quotes).
+        out: A long table per dataset with ticker, field, optional tenor and strike, value, unit and currency.
+        text: |
+          A vendor sees only the latent world, never its parameters, and sells numbers in its own form. Overnight swaps are quoted as par rates in percent, which means the generator must price real swaps with real schedules off the true Nelson-Siegel curve of that day, using the same swap conventions the curve fit later uses. The par rate is therefore exact for the true curve, and only rounding separates it from the truth.
+
+          The equity vol feed is a constant-maturity grid in percent of spot. A moneyness $m$ percent of spot is converted to log forward-moneyness on that day, the smile function gives the true vol, and a small contributor noise of 0.4 percent of the level is multiplied on.
+        math: |
+          q^{OIS} = \frac{\sum_j \big(P(t^s_j)/P(t^e_j) - 1\big)P(t^p_j)}{\sum_k a_k P(t_k)}
+
+          k = \ln\frac{m}{100} - (r - q)T, \qquad \sigma^{quote} = \sigma^{true}(k, T)\,(1 + 0.004\,\varepsilon)
+        code:
+          - fn: randr.marketdata.vendors._par_ois
+          - fn: randr.marketdata.vendors.b_vol_surface
+            expect: ['rng.normal(0, 0.004, n)']
+          - fn: randr.marketdata.vendors.b_ois_swaps
+        uses: [randr.marketdata.vendors.b_policy_sek, randr.marketdata.vendors.b_policy_eur, randr.marketdata.vendors.b_policy_usd, randr.marketdata.vendors.b_overnight, randr.marketdata.vendors.b_index, randr.marketdata.vendors.b_index_divs, randr.marketdata.vendors.b_implied_divs, randr.marketdata.vendors.b_ecb_fx, randr.marketdata.vendors.b_bond_prices, randr.marketdata.vendors.b_bond_reference, randr.marketdata.vendors.OIS_TENORS, randr.marketdata.vendors.IBOR_SWAP_TENORS, randr.marketdata.vendors.STIBOR, randr.marketdata.vendors.EURIBOR]
+      - title: IBOR, government, and FX quotes
+        in: The true OIS curve, the IBOR basis nodes, the government zero curve and the FX paths of the day.
+        out: IBOR fixings and swap par rates, government par yields or zero rates, and FX bid, ask and mid.
+        text: |
+          An IBOR swap's floating leg pays the OIS forward over its own accrual plus the true basis at the accrual end, discounted on OIS, which is the same two-curve setting the curve fit solves. Fixings (STIBOR, EURIBOR) are the OIS simple rate plus the basis plus a fixed tenor add-on.
+
+          Government quotes are par yields: the coupon that prices a bond to par on the government zero curve (a simple yield below one year). Euro government quotes are the zero rate itself. FX is quoted with bid and ask around a mid with its own independent snapshot noise per cross, and the spread widens with stress, so the three crosses are not exactly consistent in the feed.
+        math: |
+          q^{IBOR} = \frac{\sum_j \Big(\dfrac{P(t^s_j)}{P(t^e_j)} - 1 + \tau_j\, b(t^e_j)\Big) P(t^p_j)}{\sum_k a_k P(t_k)}
+
+          y^{par} = \frac{f\,\big(1 - P(T)\big)}{\sum_i P(t_i)}, \qquad \mathrm{ask} - \mathrm{bid} = s_0\,(1 + 2\,\mathrm{stress})
+        code:
+          - fn: randr.marketdata.vendors._par_ibor
+          - fn: randr.marketdata.vendors._par_govt
+          - fn: randr.marketdata.vendors.b_fx_spot
+            expect: ['sp = spread[pair] * (1 + 2 * w.stress)']
+        uses: [randr.marketdata.vendors.b_ibor, randr.marketdata.vendors.b_ibor_swaps, randr.marketdata.vendors.b_sek_govt, randr.marketdata.vendors.b_eur_govt, randr.marketdata.vendors.b_ust]
+      - title: Publication calendar, holidays and lag
+        in: A dataset's long table, the vendor's publication calendar, its holiday behaviour and its lag.
+        out: The table as it would be published, each row stamped with the date it became available.
+        text: |
+          Every dataset follows a publication calendar. In the default mode a vendor publishes nothing on its own holidays. Some vendors (a rates service, a vol service) publish every day across several markets, and on a local holiday they repeat the last local value, so a stale-looking value is part of the product. Overnight fixings are published on the next open day, so their as-of date is one business day after their value date, and the last value date has no publication yet.
+
+          The generator only fixes the date logic here. The cleaning stage later decides whether any of this is a defect.
+        math: |
+          \text{as-of} = \begin{cases} d & \text{lag } 0 \\ \mathrm{next\ open}(d) & \text{fixings} \end{cases}, \qquad x_d = x_{d^-} \text{ on a local holiday (stale mode)}
+        code:
+          - fn: randr.marketdata.ingest.publish
+          - fn: randr.marketdata.vendors.local_calendar_for
+        uses: [randr.marketdata.vendors.Dataset]
+        checks: [raw-feeds-publication-calendar, raw-feeds-holiday-stale, raw-feeds-fixing-lag]
+      - title: Defects injected into the feeds
+        in: A published dataset, per-dataset Poisson means for each defect, and the seeded generator.
+        out: The same dataset with missing files, stale prints, fat-finger outliers and late corrections, and a log of each one.
+        text: |
+          Real feeds are not clean, and a cleaning stage that has never met a defect proves nothing. So the generator injects four kinds, each written to a log that only tests read. Whole delivery days go missing. A few prints repeat the previous day's value. A few prints are wrong by a factor ten, a tenth, a sign flip or a dropped digit, and the vendor never corrects them. And a few prints are first published off by 0.2 to 2 percent and corrected one to three days later by a new batch; a print that is already a fat finger is never picked for a correction, so a correction always restores a clean value.
+
+          The counts are Poisson with the means set in the generator configuration.
+        math: |
+          N_{kind} \sim \mathrm{Poisson}(\bar n_{kind}), \qquad v^{bad} = v\,\big(1 \pm U(0.002,\,0.02)\big) \ \text{(first print of a correction)}
+        code:
+          - fn: randr.marketdata.ingest.apply_quirks
+            from: miss = rng.choice(days
+            to: df.loc[i, "value"] = nv
+            expect: ['rng.uniform(size=len(df)) < q["random_stale_prob"]']
+      - title: Stamp lineage and write the raw files
+        in: The defective dataset and the vendor's publication time zone and time.
+        out: One parquet file per as-of date and batch under the vendor's folder, with unchanged values and the lineage columns.
+        text: |
+          The ingester does not clean. It stamps each row with the quote time (the vendor's local publication time), the time it was ingested (publication time converted to UTC plus a random delay of a few minutes), the source, the dataset and a batch id, and writes it exactly as received. A late correction is stored as a new batch with a later ingestion time, a day or more later, so first prints are kept and nothing is overwritten.
+
+          Static reference files (exchange series lists) keep the source's own columns and receive only the lineage columns.
+        math: |
+          t^{ingest} = t^{publish}_{UTC} + \mathrm{U}\{3,\dots,44\}\ \text{min}, \qquad t^{ingest}_{corr} = t^{ingest} + 24\cdot 60\cdot\mathrm{delay} + 17\ \text{min}
+        code:
+          - fn: randr.marketdata.ingest.write_raw
+          - fn: randr.marketdata.ingest._quote_times
+        uses: [randr.marketdata.ingest.RAW_COLUMNS, randr.marketdata.vendors.ReferenceDataset, randr.marketdata.vendors.DATASETS, randr.marketdata.vendors.EXCHANGE_DATASETS, randr.marketdata.vendors.REFERENCE_DATASETS]
+      - title: Read the raw layer back and look for trouble
+        in: The raw parquet files of one dataset.
+        out: The latest print per key, and tables of corrections, missing days, suspected outliers and stale repeats.
+        text: |
+          A downstream user sees every batch. The latest ingestion time wins, so late corrections replace first prints, and the first print stays available to see what a user would have seen on the day. Four diagnostics then look for what the feed did wrong, without reading anything from the hidden truth: deliveries missing from the publication calendar, keys printed twice, spikes that revert, and repeats in series that otherwise move daily.
+        math: |
+          \mathrm{score}_t = \frac{|\Delta_t|}{\mathrm{MAD}}, \qquad \mathrm{flag} \iff \mathrm{score}_t > 12 \,\wedge\, \mathrm{sign}(\Delta_t) = -\mathrm{sign}(\Delta_{t+1}) \,\wedge\, |\Delta_{t+1}| > \tfrac12|\Delta_t|
+        code:
+          - fn: randr.marketdata.raw.latest
+          - fn: randr.marketdata.raw.outliers
+          - fn: randr.marketdata.raw.stale
+        uses: [randr.marketdata.raw.corrections, randr.marketdata.raw.missing_days, randr.marketdata.raw.repeats]
+        checks: [raw-feeds-missing-delivery, raw-feeds-late-correction, raw-feeds-spike-revert, raw-feeds-stale-repeat]
+
+checks:
+  - id: synthetic-world-policy-floor
+    title: The USD policy rate stops at the effective lower bound
+    kind: repair
+    tests: A simulated cut that would take the USD policy rate below its floor is shortened.
+    math: step \leftarrow \max\big(\text{step},\ \text{floor} - r^{policy}_{current}\big)
+    tolerance: Floor 0.125 percent (the middle of a 0 to 0.25 percent target range); only USD has a floor, SEK and EUR may go negative.
+    on_fail: Nothing raises. The cut is cut short so the rate lands at the floor.
+    code:
+      fn: randr.marketdata.simulate.simulate
+      from: 'if ccy in POLICY_FLOOR:'
+      to: step = max(step, POLICY_FLOOR[ccy]
+  - id: synthetic-world-basis-floor
+    title: The IBOR basis stays at or above one basis point
+    kind: repair
+    tests: A simulated IBOR minus OIS basis that noise would push below one basis point is lifted to it.
+    math: b \leftarrow \max\big(b_{base}\cdot m_{stress} + \text{noise},\ 1\big) \text{ bp}
+    tolerance: Lower bound 1.0 basis point at every node and every day.
+    on_fail: Nothing raises. The node is clamped to 1 basis point.
+    code:
+      fn: randr.marketdata.simulate.simulate
+      from: w.basis_nodes[ccy] = (tn, np.maximum
+      to: w.basis_nodes[ccy] = (tn, np.maximum
+      expect: ['np.maximum(base[None, :] * mult[:, None] + noise, 1.0)']
+  - id: synthetic-world-smile-library-length
+    title: The smile library has enough days
+    kind: raise
+    tests: The real-smile library must hold at least as many SPX trading days as the synthetic market has days.
+    math: n_{library} \ge n_{days}
+    tolerance: Strict; the library has to cover every synthetic business day, since day i takes its shape from library day i counted from the end.
+    on_fail: A ValueError stating how many library days exist and how many the market needs; no market is generated.
+    code:
+      fn: randr.marketdata.smiles.SmileShapes.__init__
+      from: 'if n_lib < n_days:'
+      to: raise ValueError
+  - id: synthetic-world-smile-wing-slope
+    title: Smile wings keep the Lee slope bound
+    kind: repair
+    tests: Beyond the quoted range the real slice is continued linearly, with the slope of the outer quotes clipped.
+    math: -2 \le \frac{\partial w}{\partial k} \le 0 \ \text{(put wing)}, \qquad 0 \le \frac{\partial w}{\partial k} \le 2 \ \text{(call wing)}
+    tolerance: Slope in total variance clipped to [-2, 0] on the put side and [0, 2] on the call side (ds/dy is clipped to plus or minus 2 over the square root of theta), measured over the outer 0.5 standard deviations of the quotes.
+    on_fail: Nothing raises. The wing slope is clipped to the bound, so the extrapolated wing cannot exceed Lee's moment limit.
+    code:
+      fn: randr.marketdata.smiles._slice_s
+      from: gl = np.clip
+      to: gr = np.clip
+      expect: ['-2 / rt', '2 / rt']
+  - id: synthetic-world-tick-floor
+    title: An unexpired option never settles below one tick
+    kind: repair
+    tests: A Black price that rounds to zero is lifted to the minimum tick before expiry; at expiry the intrinsic value settles as it is.
+    math: \text{settle} = \max\!\big(\mathrm{round}(px/\mathrm{tick})\cdot\mathrm{tick},\ \mathrm{tick}\big) \ \text{before expiry}
+    tolerance: Minimum one exchange tick (for example 0.1 on SX5E, 0.05 on SPX, 0.01 on OMXS30); zero allowed only on the expiry day.
+    on_fail: Nothing raises. The settlement is raised to one tick.
+    code:
+      fn: randr.marketdata.listed.settlements
+      from: settle = np.round(px / p.opt_tick) * p.opt_tick
+      to: settle = np.where(expiring, settle, np.maximum(settle, p.opt_tick))
+  - id: synthetic-world-iv-publication
+    title: An implied vol is published only where it is meaningful
+    kind: drop
+    tests: A contract's implied vol is dropped on days it is not yet listed, on its expiry day, and when its price is under two ticks.
+    math: \text{publish iv} \iff \text{live} \wedge T > 0 \wedge px \ge 2\,\mathrm{tick}
+    tolerance: Price at least two ticks (the vol is then not dominated by rounding), contract live and not expiring.
+    on_fail: The vol row is not written; the settlement price row still is.
+    code:
+      fn: randr.marketdata.listed.settlements
+      from: has_iv = live
+      to: has_iv = live
+  - id: raw-feeds-publication-calendar
+    title: Nothing is published on the vendor's holidays
+    kind: drop
+    tests: A dataset in skip mode keeps only value dates that are open on its publication calendar.
+    math: \text{keep}(d) \iff \text{open}(\text{calendar}, d)
+    tolerance: Exact calendar membership, no grace.
+    on_fail: The rows of a closed day are removed; that day has no file.
+    code:
+      fn: randr.marketdata.ingest.publish
+      from: keep = set(days[open_pub])
+      to: df = df[df.value_date.isin(keep)]
+  - id: raw-feeds-holiday-stale
+    title: On a local holiday a stale vendor repeats the last value
+    kind: repair
+    tests: In stale mode a value on a holiday of its own market is replaced with the last value of the same series.
+    math: |
+      x_d \leftarrow x_{d'}, \quad d' = \max\{d' < d : \text{open}(\text{local}, d')\}
+    tolerance: Exact repeat of the previous local value; if no earlier value exists the row is dropped.
+    on_fail: Nothing raises. The row is kept with the previous value.
+    code:
+      fn: randr.marketdata.ingest.publish
+      from: closed = g.value_date.map(local_open) == False
+      to: g["value"] = g.groupby
+  - id: raw-feeds-fixing-lag
+    title: Fixings are published on the next open day
+    kind: drop
+    tests: A fixing is published only if its value date has a following open publication day; its as-of date is that day.
+    math: \text{as-of}(d) = \mathrm{next\ open}(d), \quad d \in \{\text{open days except the last}\}
+    tolerance: One business day lag on the publication calendar. The last open day has no publication yet.
+    on_fail: The last value date is dropped from the table.
+    code:
+      fn: randr.marketdata.ingest.publish
+      from: fix_days = days[open_pub]
+      to: df["as_of_date"] = df.value_date.map(nxt)
+  - id: raw-feeds-missing-delivery
+    title: Missing deliveries
+    kind: diagnostic
+    tests: Business days on the publication calendar between the first and last delivery for which the dataset has no file.
+    math: |
+      \{d \in \text{bdays}(d_{min}, d_{max}) : \text{open}(\text{cal}, d) \wedge d \notin \text{delivered}\}
+    tolerance: Zero tolerated; each such day is listed.
+    on_fail: Nothing raises. The days are returned for the cleaning stage and the monitor to show.
+    code:
+      fn: randr.marketdata.raw.missing_days
+  - id: raw-feeds-late-correction
+    title: Keys printed more than once
+    kind: diagnostic
+    tests: Keys (date, ticker, field, tenor, strike) with several prints show their first and last value.
+    math: v^{first} \ne v^{last} \ \text{with}\ t^{ingest}_{first} < t^{ingest}_{last}
+    tolerance: Any key with two or more prints. The latest ingestion time wins in latest().
+    on_fail: Nothing raises. The corrected value replaces the first print; the first print stays available (first=True).
+    code:
+      fn: randr.marketdata.raw.corrections
+  - id: raw-feeds-spike-revert
+    title: Spike-and-revert outliers
+    kind: flag
+    tests: A change that is extreme against the series' own spread and is undone by the next change.
+    math: |
+      \frac{|\Delta_t|}{\max\big(1.4826\,\mathrm{med}|\Delta|,\ 0.002\,\mathrm{med}|x| + 10^{-9},\ \mathrm{tick}\big)} > 12 \ \wedge\ \mathrm{sign}\Delta_t = -\mathrm{sign}\Delta_{t+1}\ \wedge\ |\Delta_{t+1}| > \tfrac12|\Delta_t|
+    tolerance: Score above 12 against a spread floored at 0.2 percent of the series level and one tick (capped at 1 percent of the level). A spike is then at least 2.4 percent of the level, below the smallest injected fat finger of about 10 percent.
+    on_fail: Nothing raises. The row is returned with its previous value and its score.
+    code:
+      fn: randr.marketdata.raw.outliers
+      from: flag = (score > z)
+      to: flag = (score > z)
+      expect: ['z: float = 12.0']
+  - id: raw-feeds-stale-repeat
+    title: Repeated values in series that move daily
+    kind: flag
+    tests: A value identical to the previous one in a series that otherwise changes on nearly every day.
+    math: \text{flag} \iff x_d = x_{d-1} \wedge \Pr[x \text{ changes}] \ge 0.99
+    tolerance: The series must move on at least 99 percent of its days; rows in an excluded set (local holidays) are left out of both the share and the result.
+    on_fail: Nothing raises. The repeats are returned as suspected stale prints.
+    code:
+      fn: randr.marketdata.raw.stale
+      expect: ['min_move_share: float = 0.99']
+
+plumbing:
+  - ref: randr.marketdata.truth.ois_truth
+    why: Reads the stored true curve back for tests and pages; it computes no number of its own.
+  - ref: randr.marketdata.raw.datasets
+    why: Lists the source and dataset folders under the raw directory.
+  - ref: randr.marketdata.raw.load
+    why: Reads every batch of one dataset from its parquet files, untouched.
+  - ref: randr.marketdata.ingest.write_reference
+    why: Writes the exchange static-data files with lineage columns; copies columns, no number is made.
+  - ref: randr.marketdata.listed.series_file
+    why: Lays the listing calendar out in each exchange's own column layout; no number is made.
+  - ref: randr.marketdata.listed.opt_symbol
+    why: Builds the exchange-native option symbol, a text.
+  - ref: randr.marketdata.listed.fut_symbol
+    why: Builds the exchange-native future symbol, a text.
+  - ref: randr.marketdata.listed.synthetic_isin
+    why: Makes a stable ISIN-like code from a symbol, an identifier.

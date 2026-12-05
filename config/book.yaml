@@ -199,3 +199,17 @@ positions:
   lots:
   - date: *id001
     qty: 1.0
+- id: CASH.EUR
+  type: CASH
+  ccy: EUR
+  terms: {}
+  lots:
+  - date: *id001
+    qty: 1.0
+- id: CASH.USD
+  type: CASH
+  ccy: USD
+  terms: {}
+  lots:
+  - date: *id001
+    qty: 1.0

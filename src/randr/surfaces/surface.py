@@ -8,16 +8,18 @@ Two things the build had to name (P1):
   in T between expiries, proportional to T before the first and the last forward variance carried on after the last (surfaces.svi.join_T).
   So d w / dT is piecewise constant and jumps at the three interior expiries; it is never negative, so local variance is never
   negative, but it can be zero (the running maximum flattens a crossed pair) and Dupire (part 4) floors it.
-* A refit that fails. A slice whose SVI-JW fit has Durrleman's g below zero somewhere on the grid's k range falls back to the
-  grid row itself, linear in k in total variance (the repaired grid passes the static check, so the row has no butterfly arbitrage on
-  its nodes), with the same capped slopes outside as the SVI slices. Its strike derivatives are not smooth, and surface.kinds says
-  which slices fell back. A refit pair that crosses is not a fallback: the running maximum above lifts it. Both are counted in n_fallback and n_cross.
+* A refit that fails (P5). A slice whose SVI-JW fit has Durrleman's g below zero somewhere on the grid's k range is replaced by an
+  eSSVI fit of its grid row (surfaces.essvi.fit_essvi_slice): theta, rho and phi inside the butterfly bounds, so g >= 0 at every k, and
+  smooth in k, which Dupire needs. It refits worse than SVI-JW (three parameters); surface.kinds says which slices are "essvi" and
+  n_fallback counts them. (Before P5 the replacement was the grid row, linear in total variance between nodes: kinked, and Dupire's
+  local vol spiked at the nodes.) A refit pair that crosses is not a fallback: the running maximum above lifts it. n_cross counts those.
 """
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
+from .essvi import essvi_slice_w, fit_essvi_slice
 from .grid import GKM, GT
 from .svi import fit_svi_jw, join_T, svi_g, svi_slice
 
@@ -25,10 +27,11 @@ G_TOL = 1e-8             # a slice fails Durrleman if g falls below minus this o
 
 
 class Surface:
-    def __init__(self, W: np.ndarray, fit: dict, kinds: list[str], fwd=None):
+    def __init__(self, W: np.ndarray, fit: dict, kinds: list[str], fwd=None, essvi: dict | None = None):
         self.W, self.fit, self.kinds, self.fwd = W, fit, kinds, fwd
+        self.essvi = essvi or {}                          # slice index -> (theta, rho, phi) of the eSSVI replacements
         self.Ts = GT
-        self.n_fallback = sum(kd == "grid" for kd in kinds)
+        self.n_fallback = sum(kd == "essvi" for kd in kinds)
         self.n_cross = int(fit["n_cross"])
 
     @classmethod
@@ -37,21 +40,20 @@ class Surface:
         W = np.asarray(W, float)
         g = pd.DataFrame(dict(T=np.repeat(GT, GKM.shape[1]), k=GKM.ravel(), iv=np.sqrt(W / GT[:, None]).ravel()))
         fit = fit_svi_jw(g)
-        kinds = []
+        kinds, es = [], {}
         for j in range(len(GT)):
             gmin = float(svi_g(np.linspace(*fit["kq"][j], 201), *fit["raw"][j]).min())
-            kinds.append("svi" if gmin >= -G_TOL else "grid")
-        return cls(W, fit, kinds, fwd)
+            if gmin >= -G_TOL:
+                kinds.append("svi")
+            else:
+                kinds.append("essvi")
+                es[j] = fit_essvi_slice(GKM[j], W[j])
+        return cls(W, fit, kinds, fwd, es)
 
     def _slice(self, j: int, k):
         if self.kinds[j] == "svi":
             return svi_slice(self.fit, j, k)
-        k = np.asarray(k, float)
-        x, w = GKM[j], self.W[j]
-        lo, hi = x[0], x[-1]
-        inside = np.interp(k, x, w)
-        s0, s1 = np.clip((w[1] - w[0]) / (x[1] - x[0]), -2, 0), np.clip((w[-1] - w[-2]) / (x[-1] - x[-2]), 0, 2)
-        return np.where(k < lo, w[0] + s0 * (k - lo), np.where(k > hi, w[-1] + s1 * (k - hi), inside))
+        return essvi_slice_w(k, *self.essvi[j])
 
     def w(self, k, T):
         """Total variance at log-moneyness k = ln(K/F(T)) and expiry T."""

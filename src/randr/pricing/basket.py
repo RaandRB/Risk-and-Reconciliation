@@ -56,6 +56,8 @@ def price(terms, market, state, ctx, corr=None) -> BasketResult:
     df = df1(sek_ois, T)
     n = len(ids)
     corr = basket_corr(ids) if corr is None else np.asarray(corr, float)
+    if ctx.corr_bump:
+        corr = corr + ctx.corr_bump * (1.0 - np.eye(n))
     sig, logmu = np.zeros(n), np.zeros(n)
     for i, u in enumerate(ids):
         c = ccy[u]

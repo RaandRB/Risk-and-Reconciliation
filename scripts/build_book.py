@@ -99,7 +99,8 @@ def build(rules: dict) -> tuple[dict, dict]:
     add("BASKET.SEK.0001", "BASKET", "SEK",
         dict(underlying_ids=ids, weights=[1 / 3] * 3, initial_levels=[float(S[u]) for u in ids], strike=1.0, cp="C", trade_date=d0,
              expiry=add_months(d0, 12 * k["years"]), notional=float(k["notional"]), quanto=False), lots0(1.0))
-    add("CASH.SEK", "CASH", "SEK", {}, lots0(1.0))
+    for ccy in ("SEK", "EUR", "USD"):
+        add(f"CASH.{ccy}", "CASH", ccy, {}, lots0(1.0))
     cfg = dict(inception=d0, nav=float(rules["nav"]), cash_inception=0.0, positions=pos)
     return cfg, dict(krep=krep, share=share)
 

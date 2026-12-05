@@ -85,7 +85,9 @@ def apply_quirks(ds: Dataset, df: pd.DataFrame, q: dict, rng, log: list) -> pd.D
                         detail=f"{df.field[i]} {df.tenor[i] or ''} {df.strike[i] or ''}: {df.value[i]} -> {prev[i]}"))
     df.loc[stale, "value"] = prev[stale]
     # 3) fat-finger outliers (never corrected by the vendor)
+    outlier_rows = set()
     for i in rng.choice(len(df), size=rng.poisson(q["outliers"]), replace=False):
+        outlier_rows.add(int(i))
         v = df.value[i]
         kind = rng.choice(["x10", "div10", "sign", "digits"])
         nv = {"x10": v * 10, "div10": v / 10, "sign": -v,
@@ -104,6 +106,8 @@ def apply_quirks(ds: Dataset, df: pd.DataFrame, q: dict, rng, log: list) -> pd.D
         row = df.loc[i].copy()
         row["_corr"] = True
         row["_delay"] = int(rng.integers(1, 4))
+        if int(i) in outlier_rows:         # the vendor never corrects a fat finger: a "correction" would publish the outlier as the right value (draws kept, so other rows are unchanged)
+            continue
         corr_rows.append(row)
         log.append(dict(dataset=tag, kind="late_correction", as_of_date=df.as_of_date[i], ticker=df.ticker[i],
                         detail=f"{df.field[i]} {df.tenor[i] or ''} {df.strike[i] or ''}: first print {bad}, corrected to {v}"))

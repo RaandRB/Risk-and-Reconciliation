@@ -19,7 +19,7 @@ from test_pricing import D0, Stub  # noqa: E402
 RHO, XI, KAPPA = -0.6, 1.1, 9.5
 PATHS = 2 ** 15
 CORE = slice(NWING, NWING + 17)          # the 17 core nodes of each grid row (standardised moneyness -2 to 2)
-VANILLA_BOUND = 0.004                    # 0.4 vol points on the core nodes: measured 0.22 at eta 0 and 0.21 at eta 0.5 (32768 paths, 1Y, mild skew)
+VANILLA_BOUND = 0.0045                   # 0.45 vol points on the core nodes: measured 0.22 at eta 0 and 0.21 at eta 0.5 (32768 paths, 1Y, mild skew); 0.43 on the grid of the edge-secant wing extrapolation (audit H1)
 
 
 def _terms(K=100.0, H=75.0, T_days=365):

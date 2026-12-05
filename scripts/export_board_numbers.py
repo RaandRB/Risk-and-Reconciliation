@@ -9,7 +9,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "data" / "_cache" / "curves_figures.pkl"
 OUT = ROOT / "data" / "board_numbers.json"
-FIGS = ROOT / "reports" / "board_figs"
+FIGS = ROOT / "workbench" / "board_figs"
 
 
 def plain(x):

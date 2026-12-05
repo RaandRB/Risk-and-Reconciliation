@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 from randr.canonical import market
+from randr.dashboard import style
 from randr.marketdata import raw as rw
 
 ROOT = Path("data")
@@ -467,7 +468,7 @@ LAYERS = [
 
 def page(F):
     tag = lambda layer: f'<span class="layer {layer}">{layer}</span>'
-    css = (Path(__file__).parent / "writeup.css").read_text(encoding="utf-8")
+    css = style.css("writeup")
     h = [f"""<!doctype html>
 <html lang="en">
 <head>

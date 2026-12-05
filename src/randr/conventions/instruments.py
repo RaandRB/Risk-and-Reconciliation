@@ -142,3 +142,12 @@ def bond_flows(terms: BondTerms, asof: dt.date) -> BondFlows:
             flows.append((adjust(e, "F", cal), amt))
     flows[-1] = (flows[-1][0], flows[-1][1] + 100.0)
     return BondFlows(times(asof, [d for d, _ in flows]), np.array([a for _, a in flows]), accrued)
+
+
+# ------------------------------------------------------------------ interest rate swaps
+def irs_periods(terms: dict):
+    """Fixed and floating accrual periods of the swap from its effective date, on the currency's calendar."""
+    cal = calendar(CCY_CALENDAR[terms["ccy"]])
+    fix = schedule(terms["effective_date"], terms["maturity_date"], 12 // terms["fixed_freq"], cal, "MF").periods
+    flt = schedule(terms["effective_date"], terms["maturity_date"], 12 // terms["float_freq"], cal, "MF").periods
+    return cal, fix, flt

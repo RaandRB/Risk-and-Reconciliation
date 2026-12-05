@@ -1,7 +1,7 @@
 """Truth tests for curves (C1 to C5): the fit reprices its quotes, recovers the generator's curve, and its Jacobian
 gives the same par DV01 as refitting; monotone convex keeps positive forwards; bonds reprice at their Z-spread.
 
-Tolerances (pinned here, stated in docs/builds/2026-12-01-stage2-risk.md):
+Tolerances (pinned here, stated in workbench/builds/2026-12-01-stage2-risk.md):
   REPRICE   0.01 bp   every par quote, from the brief
   PILLAR    0.1 bp    fitted OIS zero minus the generator's true zero at each pillar from 3M, from the brief
   FRONT     0.5 bp    the same at 1W and 1M: no quote fixes the curve over the two days to spot, so the stub is

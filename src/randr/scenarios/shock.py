@@ -77,14 +77,23 @@ class Scenarios:
         starts, self.weights, self.stress = fhs.scenario_blocks(dx.index, horizon, fhs.stress_window(atm))
         self.factors = list(dx.columns)
         self.days, self.starts, self.z = dx.index[starts], starts, z
+        self.ends = dx.index[starts + horizon - 1]                  # the last day of each block (the first, for one day)
         self.moves = fhs.block_shock(z.values, starts, horizon, sig_T.values, flo.values, lam)
         self.sig_T, self.floor = sig_T, flo
+        self._dx = np.nan_to_num(dx.values)
 
     def __len__(self):
         return len(self.weights)
 
-    def snapshot(self, i: int) -> Snapshot:
-        return shock(self.snap, pd.Series(self.moves[i], index=self.factors), self.vol, self.base)
+    def plain_moves(self) -> np.ndarray:
+        """The unfiltered historical moves of every block (blocks x factors): the sum of its days' raw changes."""
+        c = np.vstack([np.zeros(self._dx.shape[1]), np.cumsum(self._dx, axis=0)])
+        return c[self.starts + self.horizon] - c[self.starts]
+
+    def snapshot(self, i: int, plain: bool = False) -> Snapshot:
+        """plain: the unfiltered historical moves of the same block (plain historical simulation, R3's barrier set) instead of the rescaled ones."""
+        mv = self.plain_moves()[i] if plain else self.moves[i]
+        return shock(self.snap, pd.Series(mv, index=self.factors), self.vol, self.base)
 
 
 def scenario_snapshots(snap: Snapshot, horizon: int = 1, **kw) -> Scenarios:

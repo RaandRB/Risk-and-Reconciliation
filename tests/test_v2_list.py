@@ -11,9 +11,9 @@ V2_SECTION = re.search(r"^## V2\n.*?(?=^## |\Z)", README, flags=re.M | re.S).gro
 V2_IDS = re.findall(r"^- \[[ xX]\] (V2\.\d+) ", V2_SECTION, flags=re.M)
 BARE_V2 = re.compile(r"(?<!## )\bV2\b(?!\.(?:\d|n\b)|\\\.| list)")
 DOCS = {p.relative_to(ROOT).as_posix(): p.read_text() for p in
-        [ROOT / "SPEC.md", ROOT / "docs" / "decisions.md", *sorted((ROOT / "scripts").glob("build_*.py"))]}
-DOCS["docs/decisions.yaml (cards)"] = "\n".join(  # the superseded phrases and the board's own settings quote old wording
-    l for l in (ROOT / "docs" / "decisions.yaml").read_text().splitlines() if not l.strip().startswith(("supersedes:", "later:")))
+        [ROOT / "SPEC.md", ROOT / "workbench" / "decisions-legacy.md", *sorted((ROOT / "scripts").glob("build_*.py"))]}
+DOCS["workbench/decisions.yaml (cards)"] = "\n".join(  # the superseded phrases and the board's own settings quote old wording
+    l for l in (ROOT / "workbench" / "decisions.yaml").read_text().splitlines() if not l.strip().startswith(("supersedes:", "later:")))
 DOCS["README.md"] = README.replace(V2_SECTION, "")
 
 

@@ -6,17 +6,14 @@ import datetime as dt
 
 import numpy as np
 
-from randr.conventions.calendar import calendar
 from randr.conventions.daycount import times, yf
-from randr.conventions.instruments import BondTerms
-from randr.conventions.schedule import schedule
+from randr.conventions.instruments import BondTerms, CCY_CALENDAR as CAL, irs_periods
 from randr.curves.bonds import bond_cashflows, dirty
 
 from .black import black
 from .closed import down_in_put_daily
 
 IBOR = {"RATE.STIBOR.3M": "SEK.IRS.STIBOR3M", "RATE.EURIBOR.6M": "EUR.IRS.EURIBOR6M"}
-CAL = {"SEK": "SE", "EUR": "TARGET", "USD": "US"}
 
 
 def df1(curve, T) -> float:
@@ -36,14 +33,6 @@ def bond(terms, market, state, ctx) -> float:
     """Dirty price per 100 nominal at the market's Z-spread for this bond (the Z-spread is the bond's own risk factor, C5)."""
     bt = BondTerms(terms["coupon"] * 100, terms["maturity_date"], terms["ccy"], terms.get("coupon_freq", 1), terms.get("issue_date"))
     return dirty(bond_cashflows(bt, market.date.date()), market.ois(terms["ccy"]), market.z[terms["id"]])
-
-
-def irs_periods(terms):
-    """Fixed and floating accrual periods of the swap from its effective date, on the currency's calendar."""
-    cal = calendar(CAL[terms["ccy"]])
-    fix = schedule(terms["effective_date"], terms["maturity_date"], 12 // terms["fixed_freq"], cal, "MF").periods
-    flt = schedule(terms["effective_date"], terms["maturity_date"], 12 // terms["float_freq"], cal, "MF").periods
-    return cal, fix, flt
 
 
 def irs(terms, market, state, ctx) -> float:

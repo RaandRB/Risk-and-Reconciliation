@@ -42,7 +42,8 @@ def value(book: Book, market, st: State, ctx: PricingContext | None = None) -> p
         terms = dict(p.terms, id=p.id, ccy=p.ccy)
         bench = np.nan
         if p.type == "CASH":
-            local, fx = st.cash, 1.0
+            local = st.cash.get(p.ccy, 0.0)
+            fx = to_sek(market.snap.fx, p.ccy)
         else:
             local = q * PRICERS[p.type](terms, market, st, ctx) if q else 0.0
             fx = to_sek(market.snap.fx, p.ccy)

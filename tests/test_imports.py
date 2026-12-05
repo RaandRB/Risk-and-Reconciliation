@@ -14,8 +14,9 @@ LAYERS = {
     "market": 5, "book": 5,
     "pricing": 6,
     "scenarios": 7,
-    "risk": 8, "explain": 8,
-    "dashboard": 9,
+    "risk": 8,
+    "explain": 9,
+    "dashboard": 10,
 }
 
 

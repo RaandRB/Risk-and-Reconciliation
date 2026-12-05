@@ -1,0 +1,482 @@
+# Volatility surfaces: from a day's vendor smiles to a smooth, arbitrage-free surface and its local volatility. OWNER: surfaces writer.
+outputs:
+  - id: svi-smile
+    title: SVI smile per expiry
+    gist: One smooth five-parameter curve of total variance against log-moneyness for each quoted expiry, fitted to the day's vendor implied vols on the day's forward.
+    inputs: [clean-market, forwards, ois-curve, conventions]
+    stored: [data/derived/svi_jw.parquet]
+    derivation:
+      from:
+        - id: clean-market
+          gives: "Quoted implied vols $\\sigma(K/S, T)$ and spot $S$."
+        - id: ois-curve
+          gives: "Discount factor $P(0, t) = e^{-z(t)t}$."
+        - id: forwards
+          gives: "Forward $F(T) = \\dfrac{S - \\sum_{t_i \\le T} D_i\\, P(0, t_i)}{P(0, T)}$ for converting spot moneyness $K/S$ to log-moneyness $k = \\ln(K/F(T))$."
+        - id: conventions
+          gives: "Day-count year fractions $T$ for option expiry tenors."
+      steps:
+        - phase: "I. Map vendor quotes to log-moneyness"
+          why: "Option smiles are symmetric around the forward $F(T)$ rather than spot $S$. Re-express each quote as log-moneyness $k = \\ln(K/F(T))$ and total variance $w = \\sigma^2 T$."
+          output: svi-smile
+          include: [1]
+        - phase: "II. Parameterise and fit each expiry's smile"
+          why: "SVI-JW coordinates $(v, \\psi, p, c, \\tilde{v})$ provide intuitive starting points that map bijectively to raw SVI parameters $(a, b, \\rho, m, \\sigma)$, enabling independent least-squares fits in implied vol per expiry."
+          output: svi-smile
+          include: [2, 3]
+        - phase: "III. Extrapolate wings with bounded slopes"
+          why: "Outside the quoted strike range $[k_0, k_1]$, extend total variance linearly with slopes capped by Lee's moment bound $|w'(k)| \\le 2$ and the outer secant slope."
+          output: svi-smile
+          include: [5]
+    steps:
+      - title: Vendor quotes move to log-moneyness on the forward
+        in: Vendor implied vols $\sigma$ at moneyness $K/S$ and nine tenors, the spot, the dividend points and the OIS curve.
+        out: Rows of expiry $T$, log-moneyness $k$ and implied vol, on the same forward the pricers use.
+        text: |
+          Vendors quote strikes as a share of spot, but an option smile is symmetric-looking only around the forward. So each quote is re-expressed as $k = \ln(K/F)$ with the forward $F(T)$ of [[o:forwards]], built from spot, dividends and the discount curve of [[o:ois-curve]]. The surface then sits on the very forward the pricers will use.
+
+          The fit uses nothing from the day before: a day computed alone and a day computed inside a batch give the same smile.
+        math: |
+          k = \ln\frac{K}{F(T)} = \ln\frac{K}{S} - \ln\frac{F(T)}{S}, \qquad w = \sigma^2 T
+        code:
+          - fn: randr.market.volgrid.day_grid
+            from: Ts = np.sort
+            to: t_fit = time.perf_counter
+            note: The forward comes from the equity forward function; the fit input is the three columns T, k, iv.
+        uses: [randr.forwards.equity.forward]
+      - title: The smile is written in SVI-JW coordinates
+        in: Five numbers per expiry that mean something to a trader.
+        out: The raw SVI parameters $(a, b, \rho, m, \sigma)$ that define total variance, and the way back.
+        text: |
+          Raw SVI is a hyperbola in $k$, but its five parameters are hard to guess and hard to read. The "jump-wings" set describes the same curve by ATM variance $v$, ATM skew $\psi$, put-wing slope $p$, call-wing slope $c$ and minimum variance $\tilde v$. These are the numbers a trader would quote and they are easy to start a fit from. The conversion is the exact lemma of Gatheral and Jacquier (2014).
+        math: |
+          w(k) = a + b\left(\rho (k - m) + \sqrt{(k-m)^2 + \sigma^2}\right)
+
+          b = \frac{\sqrt{w_t}}{2}(c + p), \qquad \rho = 1 - \frac{p\sqrt{w_t}}{b}, \qquad w_t = v\,t
+        code:
+          - fn: randr.surfaces.svi.svi_raw
+          - fn: randr.surfaces.svi.jw_to_raw
+          - fn: randr.surfaces.svi.raw_to_jw
+      - title: One free fit per expiry
+        in: The quotes of one expiry and a few starting points built from its ATM vol.
+        out: Raw SVI parameters for each expiry, and the fit error in basis points of vol.
+        text: |
+          Each expiry is fitted alone by least squares in vol, not in variance, so that a one-vol-point miss counts the same on a short and a long expiry. The search runs in the jump-wing coordinates with bounds that only keep the map back to raw SVI defined; it starts from two generic shapes and keeps the better. Nothing ties one expiry to the next, so the fit can follow each smile exactly, and any inconsistency between expiries is found afterwards by a check.
+        math: |
+          \min_{\theta}\ \sum_i \left(\sqrt{\frac{w_{\theta}(k_i)}{T}} - \sigma_i\right)^2
+        code:
+          - fn: randr.surfaces.svi.fit_svi_jw
+            from: for j, t in enumerate(Ts)
+            to: out["rmse_slice"].append
+            note: The residual is in vol; the variance is floored at 1e-12 so the square root exists during the search.
+        checks: [svi-smile-fit-rmse]
+      - title: Does the fitted smile admit arbitrage
+        in: The fitted slices, evaluated inside each expiry's quoted strikes.
+        out: The smallest density factor $g$, the smallest calendar gap, the number of crossing pairs and the largest wing slope.
+        text: |
+          A smile can fit every quote and still imply a negative probability density. Durrleman's function $g(k)$ is proportional to that density, so $g \ge 0$ everywhere means the slice has no butterfly arbitrage. Between two expiries the total variance must not fall as $T$ grows at a fixed $k$, which is the calendar condition. Both are measured and reported on the fit, not forced here; the surface step of [[o:vol-surface]] is what acts on them.
+        math: |
+          g(k) = \left(1 - \frac{k\,w'}{2w}\right)^2 - \frac{w'^2}{4}\left(\frac1w + \frac14\right) + \frac{w''}{2}
+
+          w_{T_{j+1}}(k) - w_{T_j}(k) \ge 0 \quad \text{for } k \text{ in both quoted ranges}
+        code:
+          - fn: randr.surfaces.svi.svi_g
+          - fn: randr.surfaces.svi.fit_svi_jw
+            from: out["g_min"]
+            to: out["wing_max"]
+        uses: [randr.surfaces.svi.slice_g, randr.surfaces.svi.density_slice, randr.surfaces.svi.KCAL]
+        checks: [svi-smile-durrleman, svi-smile-calendar-cross]
+      - title: Outside the quoted strikes the smile runs straight
+        in: A fitted slice and the first and last quoted log-moneyness.
+        out: Total variance at any $k$, SVI inside the quoted range, a straight line in $w$ outside.
+        text: |
+          Past the last quote nothing disciplines the fit, and SVI's own slope there can be set by a single stray quote. So outside the quoted range the variance continues as a straight line from the end strike. Its slope is the SVI slope at that strike, held to Lee's moment bound (between $-2$ and $0$ on the put side, $0$ and $2$ on the call side) and also to the secant slope over the outer {{randr.surfaces.svi.EDGE_FRAC}} share of the range if that is flatter.
+        math: |
+          w(k) = w(k_1) + s_1\,(k - k_1), \qquad s_1 = \operatorname{clip}\!\big(\min(w'(k_1),\, s^{\mathrm{sec}}_1),\ 0,\ 2\big)
+        code:
+          - fn: randr.surfaces.svi.svi_slice
+            from: k0, k1 = fit
+            to: return w
+        uses: [randr.surfaces.svi.svi_w]
+        checks: [svi-smile-wing-slope]
+      - title: Arbitrage in the quotes themselves
+        in: The quote rows of the day.
+        out: Two flags, calendar and butterfly, about the vendor data.
+        text: |
+          Before blaming the fit, the raw quotes are tested. Calendar: a quote's total variance above the next expiry's, read linearly between that expiry's quotes at the same $k$. Butterfly: the quoted call prices, on a forward of 1, must be convex in strike. Both flags are carried to the stored checks table so a bad day is visible rather than silently smoothed.
+        math: |
+          c(k) = N(d_1) - e^{k}N(d_2), \quad d_{1,2} = -\frac{k}{\sqrt w} \pm \frac{\sqrt w}{2}
+
+          \frac{c_{i+1}-c_i}{K_{i+1}-K_i} - \frac{c_i-c_{i-1}}{K_i-K_{i-1}} \ge 0
+        code:
+          - fn: randr.surfaces.svi.quote_arb
+            from: Ts = np.sort
+            to: return cal, conv
+        uses: [randr.surfaces.svi.call_n, randr.surfaces.svi.otm_n, randr.surfaces.svi.w_from_call]
+        checks: [svi-smile-quote-arb]
+      - title: eSSVI as a comparison fit
+        in: The same quotes of all expiries.
+        out: Per-expiry level $\theta_j$ and correlation $\rho_j$, with shared curvature parameters.
+        text: |
+          eSSVI ties all expiries into one surface with a handful of numbers, which makes calendar and butterfly conditions simple inequalities. It was fitted next to SVI-JW as a comparison and was not chosen for the production fit because it follows the quotes less closely. It is kept because it is the shape that is guaranteed free of butterfly arbitrage, which the surface step uses for repair.
+        math: |
+          w(k) = \frac{\theta}{2}\left(1 + \rho\,\varphi k + \sqrt{(\varphi k + \rho)^2 + 1 - \rho^2}\right), \qquad \varphi(\theta) = \frac{\eta}{\theta^{\gamma}(1+\theta)^{1-\gamma}}
+        code:
+          - fn: randr.surfaces.essvi.essvi_w
+          - fn: randr.surfaces.essvi.fit_essvi
+            from: wt = np.where
+            to: p = dict
+        uses: [randr.surfaces.essvi.g_func, randr.surfaces.essvi.density]
+        checks: [svi-smile-essvi-bounds]
+
+  - id: vol-grid
+    title: Daily vol grid
+    gist: The day's smiles read onto a fixed grid of 5 tenors by 25 nodes of total variance, checked for static arbitrage on call prices and, if it fails, repaired by the smallest vega-weighted change.
+    inputs: [svi-smile]
+    stored: [data/derived/vol_grid.parquet, data/derived/vol_checks.parquet]
+    derivation:
+      from:
+        - id: svi-smile
+          gives: "Fitted per-expiry SVI-JW total-variance slices $w_j(k)$ with Lee-bounded linear wing extrapolation."
+      steps:
+        - phase: "I. Sample smiles onto a fixed standardised-moneyness grid"
+          why: "Scenario shocks act on fixed coordinates across days, so evaluate the fitted slices on a 5 × 25 grid of standardised moneyness $x = k / (0.2\\sqrt{T})$ and wing nodes."
+          output: vol-grid
+          include: [1, 2]
+        - phase: "II. Enforce static no-arbitrage via LP repair"
+          why: "Independent per-expiry fits can violate butterfly convexity or calendar monotonicity. Convert grid variances to undiscounted call prices $c_{j,i}$, test linear arbitrage inequalities $A c \\le b$, and apply the smallest vega-weighted LP repair back to total variance."
+          output: vol-grid
+          include: [3, 4, 5]
+    steps:
+      - title: The fixed grid
+        in: Five tenors, 1M to 2Y.
+        out: Node log-moneyness $k_{j,i}$ for each tenor row, 25 nodes per row.
+        text: |
+          Scenarios shock the surface by moving numbers on a grid, so the grid must be the same on every day and in every scenario. The core nodes are sticky in standardised moneyness $x = k/(0.2\sqrt T)$, from $-2$ to $2$ in steps of a quarter, so a node means the same number of standard deviations at every tenor. Each side adds {{randr.surfaces.grid.NWING}} wing nodes, out to {{randr.surfaces.grid.WLO}} and {{randr.surfaces.grid.WHI}} of the forward (the quoted range) or $|x| = {{randr.surfaces.grid.WX}}$, whichever is wider.
+        math: |
+          k_{j,i} = x_i \cdot 0.2\sqrt{T_j}, \qquad x_i = -2, -1.75, \dots, 2
+        code:
+          - fn: randr.surfaces.grid._grid_row
+          - fn: randr.surfaces.grid.GKM
+        uses: [randr.surfaces.grid.GT, randr.surfaces.grid.GX, randr.surfaces.grid.NWING, randr.surfaces.grid.WLO, randr.surfaces.grid.WHI, randr.surfaces.grid.WX, randr.surfaces.grid.NK, randr.surfaces.grid.I0]
+      - title: The smile is read at the grid nodes
+        in: The fitted slices of [[o:svi-smile]] and the node log-moneyness.
+        out: Total variance $W_{j,i}$ on the grid.
+        text: |
+          Each row of the grid is the smile of the expiry nearest that tenor, read at the row's own nodes with the controlled extrapolation of the wings and the joining rule in $T$. The grid holds what the pricers will later see.
+        math: |
+          W_{j,i} = w(k_{j,i},\, T_j)
+        code:
+          - fn: randr.surfaces.svi.svi_w
+          - fn: randr.surfaces.svi.join_T
+            from: Wk = np.maximum.accumulate
+            to: return out
+      - title: Static no-arbitrage as linear inequalities on call prices
+        in: The grid as undiscounted call prices $c_{j,i}$ on a forward of 1, strikes $K = e^{k}$.
+        out: A matrix $A$ and vector $b$ such that the grid is free of static arbitrage when $A c \le b$.
+        text: |
+          No static arbitrage is the same as four facts about call prices, and each is linear in them. A call falls with strike, is convex in strike (a butterfly has no negative price), stays above intrinsic value, and, at a fixed $k$, rises with expiry. The calendar rows read the longer expiry linearly between its nodes at the shorter row's $k$. Prices make the conditions linear; in total variance they would not be.
+        math: |
+          c_{i+1} \le c_i, \qquad \frac{c_{i+1}-c_i}{K_{i+1}-K_i} \ge \frac{c_i-c_{i-1}}{K_i-K_{i-1}}
+
+          c_{j,i} \ge (1 - K_i)^{+}, \qquad c_{j+1}(k) \ge c_j(k)
+        code:
+          - fn: randr.surfaces.grid.grid_constraints
+            from: for j in range(nT)
+            to: return np.array(rows)
+          - fn: randr.surfaces.grid.grid_ok
+        uses: [randr.surfaces.grid.GA, randr.surfaces.grid.GB, randr.surfaces.svi.call_n]
+        checks: [vol-grid-static-arb]
+      - title: The smallest repair in vol
+        in: A grid that fails the constraints.
+        out: Repaired call prices, each moved as little as possible.
+        text: |
+          If the grid fails, it is moved to the nearest grid that passes, found by a linear program. Distance is the sum of price changes each divided by that node's vega, which is the same as the size of the vol move. Without the vega weight a cheap far-wing option would absorb the whole repair with a huge vol change. The program is solved with a small margin so the result passes the check on its own tolerance rather than on the solver's edge.
+        math: |
+          \min_{u,\,v \ge 0}\ \sum_n \frac{u_n + v_n}{\mathcal{V}_n} \quad \text{subject to}\quad A(c + u - v) \le b - \varepsilon
+        code:
+          - fn: randr.surfaces.grid.lp_repair
+            from: c = call_n
+            to: options=HIGHS)
+        uses: [randr.surfaces.grid.HIGHS, randr.surfaces.grid.MARGIN]
+        checks: [vol-grid-lp-repair]
+      - title: Back to total variance, and again if needed
+        in: Repaired call prices.
+        out: A repaired grid of total variance and the largest vol change it needed.
+        text: |
+          Each moved price is turned back into a total variance by inverting the out-of-the-money option (put-call parity makes this exact in the deep wings). The inversion leaves a few grids a hair over the tolerance, so the repair is repeated, at most three times, until the grid passes. The largest vol change is stored with the day.
+        math: |
+          W_{j,i}: \quad \ln \mathrm{otm}(k_{j,i}, W_{j,i}) = \ln\!\big(c'_{j,i} - (1 - e^{k})^{+}\big)
+        code:
+          - fn: randr.surfaces.grid.lp_repair
+            from: c2 = (c
+            to: return W2
+          - fn: randr.market.volgrid.day_grid
+            from: bad = not grid_ok
+            to: W = W2
+        uses: [randr.surfaces.svi.otm_n, randr.market.volgrid.grids_for_day]
+        checks: [vol-grid-lp-repair]
+
+  - id: vol-surface
+    title: Vol surface
+    gist: A smooth surface of total variance in strike and expiry, rebuilt by refitting SVI-JW on each row of the repaired grid, that the pricers read at any strike and any time.
+    inputs: [vol-grid, forwards]
+    derivation:
+      from:
+        - id: clean-market
+          gives: "Quoted implied vols $\\sigma(K/S, T)$ and spot $S$."
+        - id: ois-curve
+          gives: "Discount factor $P(0, t) = e^{-z(t)t}$."
+        - id: forwards
+          gives: "Forward $F(T) = \\dfrac{S - \\sum_{t_i \\le T} D_i\\, P(0, t_i)}{P(0, T)}$ for converting strike to log-moneyness $k = \\ln(K/F(T))$."
+      steps:
+        - phase: "I. Fit each expiry's smile"
+          why: "Vendor quotes arrive as implied vols at spot-moneyness ratios $K/S$. Express them in log-moneyness $k = \\ln(K/F(T))$ and fit a smooth SVI-JW curve per expiry with controlled wing slopes."
+          output: svi-smile
+          include: [1, 2, 3, 5]
+        - phase: "II. Sample onto a fixed grid and remove static arbitrage"
+          why: "Independent per-expiry fits can still cross in calendar or violate butterfly convexity. Evaluate them on a fixed 5 × 25 grid and apply the smallest vega-weighted LP repair on call prices."
+          output: vol-grid
+          include: [1, 2, 3, 4, 5]
+        - phase: "III. Rebuild a continuous surface for pricers"
+          why: "Pricers and Dupire local volatility need smooth derivatives in $k$ at any expiry $T$. Refit each repaired grid row, fall back to eSSVI if Durrleman fails, and join slices monotonically in expiry."
+          output: vol-surface
+          include: [1, 2, 3, 4]
+    steps:
+      - title: Refit each grid row
+        in: The repaired grid $W$ (5 x 25) and the forward function.
+        out: An SVI-JW slice for each of the five tenors.
+        text: |
+          The grid is only 25 points a row, but a pricer and Dupire need a function with derivatives in strike. So each row is refitted by SVI-JW, the same fit as in [[o:svi-smile]]. The same construction applies to today's grid and to every scenario grid, which is why the surface is a function of a grid alone.
+        math: |
+          \sigma_{j,i} = \sqrt{W_{j,i}/T_j}, \qquad W_{j,i} \approx w^{\mathrm{SVI}}_j(k_{j,i})
+        code:
+          - fn: randr.surfaces.surface.Surface.from_grid
+            from: W = np.asarray
+            to: fit = fit_svi_jw
+        uses: [randr.surfaces.surface.Surface]
+      - title: A slice that fails Durrleman is replaced
+        in: Each refitted slice and its $g(k)$ over the grid's $k$ range.
+        out: A kind per slice, "svi" or "essvi", and for the latter the eSSVI parameters.
+        text: |
+          A slice with a negative density somewhere on the grid range is replaced by an eSSVI fit of its grid row. There $\varphi$ is limited to the Gatheral and Jacquier bounds, so $g \ge 0$ at every $k$ by construction, and the slice stays smooth in $k$, which Dupire needs. It fits worse than SVI-JW because it has three parameters. The number replaced is kept as $n_{\mathrm{fallback}}$.
+        math: |
+          \theta\varphi(1+|\rho|) \le 4, \qquad \theta\varphi^2(1+|\rho|) \le 4 \ \Longrightarrow\ g(k) \ge 0
+        code:
+          - fn: randr.surfaces.surface.Surface.from_grid
+            from: kinds, es
+            to: return cls
+          - fn: randr.surfaces.essvi.fit_essvi_slice
+            from: iv = np.sqrt(w)
+            to: return par(best.x)
+          - fn: randr.surfaces.essvi.phi_max
+        uses: [randr.surfaces.essvi.essvi_slice_w, randr.surfaces.essvi.slice_g, randr.surfaces.surface.G_TOL]
+        checks: [vol-surface-durrleman-fallback]
+      - title: Slices are joined in expiry
+        in: Total variance of each slice at the requested $k$.
+        out: $w(k, T)$ for any expiry.
+        text: |
+          At a fixed $k$, each slice is first lifted to the running maximum of the earlier ones, so total variance never falls with $T$. Between slices it is linear in $w$, so its $T$-derivative is piecewise constant and jumps at each interior expiry. Before the first slice it is proportional to $T$. After the last, the last forward variance (floored at 0) is carried on.
+        math: |
+          W_j(k) \leftarrow \max_{i \le j} W_i(k), \qquad w(k,T) = (1-a)\,W_j(k) + a\,W_{j+1}(k), \quad a = \frac{T - T_j}{T_{j+1} - T_j}
+        code:
+          - fn: randr.surfaces.svi.join_T
+            from: Wk = np.maximum.accumulate
+            to: return out
+        checks: [vol-surface-calendar-lift]
+      - title: Read the surface at a strike and a time
+        in: A strike $K$ (or $k$) and an expiry $T$.
+        out: Total variance, implied vol, the smile function of one expiry.
+        text: |
+          Strike goes to $k$ with the forward, then the join above gives total variance, and implied vol follows. Two diagnostics are kept: the vol error of the refit against the grid it came from, and the jump of the $T$-slope at each interior expiry relative to the slope on either side.
+        math: |
+          \sigma(K,T) = \sqrt{\frac{w(\ln(K/F(T)),\,T)}{T}}
+        code:
+          - fn: randr.surfaces.surface.Surface.w
+          - fn: randr.surfaces.surface.Surface.iv
+          - fn: randr.surfaces.surface.Surface.refit_error
+        uses: [randr.surfaces.surface.Surface.slice, randr.surfaces.surface.Surface.t_jumps, randr.surfaces.surface.Surface._slice]
+
+  - id: local-vol
+    title: Local volatility
+    gist: The Dupire local variance of the surface at any strike and time, which the barrier and path-dependent pricers diffuse with.
+    inputs: [vol-surface]
+    derivation:
+      from:
+        - id: vol-surface
+          gives: "Arbitrage-repaired, $T$-monotone total-variance surface $w(k, T)$ with smooth strike derivatives."
+      steps:
+        - phase: "I. Evaluate Dupire's quotient by finite differences"
+          why: "Dupire's local variance $\\sigma^2_{LV}(k, T)$ expresses instantaneous variance in terms of $w_T$, $w_k$, and $w_{kk}$, approximated on $w(k, T)$ using central differences in $k$ and forward differences in $T$."
+          output: local-vol
+          include: [1, 2]
+        - phase: "II. Floor numerator and denominator for stability"
+          why: "Floor $w_T$ at $0$ and the density denominator $D$ at $D_{\\min}$ so local variance remains non-negative and well-defined everywhere."
+          output: local-vol
+          include: [3]
+    steps:
+      - title: Dupire in total variance
+        in: The surface $w(k,T)$ and its first and second strike derivatives.
+        out: The local variance $\sigma^2_{LV}(k,T)$.
+        text: |
+          Dupire's formula says what instantaneous volatility, as a function of price and time only, would reproduce every option price on the surface. Written in total variance at log-moneyness, the numerator is the slope of $w$ in time and the denominator measures the density through $w$ and its strike derivatives; the denominator equals the Durrleman $g$ times a positive factor, so it is positive when the surface has no butterfly arbitrage.
+        math: |
+          \sigma^2_{LV}(k,T) = \frac{\partial_T w}{1 - \dfrac{k}{w}w_k + \dfrac14\left(-\dfrac14 - \dfrac1w + \dfrac{k^2}{w^2}\right)w_k^2 + \dfrac12 w_{kk}}
+        code:
+          - fn: randr.surfaces.localvol.local_var
+            from: w = np.maximum
+            to: den = 1
+        uses: [randr.surfaces.localvol.local_vol]
+      - title: Derivatives by finite differences
+        in: The surface read at a few neighbouring points.
+        out: $w_k$, $w_{kk}$ and $w_T$ at each point.
+        text: |
+          Strike derivatives are central differences with step {{randr.surfaces.localvol.H_K}}. The time derivative is at fixed $k$ with step {{randr.surfaces.localvol.H_T}}, taken forward so it reads the slope of the interval the time sits in; this matters because the slope is piecewise constant and jumps at each expiry.
+        math: |
+          w_k \approx \frac{w(k+h) - w(k-h)}{2h}, \qquad w_{kk} \approx \frac{w(k+h) - 2w + w(k-h)}{h^2}, \qquad w_T \approx \frac{w(T+\delta) - w(T)}{\delta}
+        code:
+          - fn: randr.surfaces.localvol.local_var
+            from: k, T = np.broadcast_arrays
+            to: wt = (surface.w
+      - title: Floors keep the variance defined
+        in: The numerator and denominator at each point.
+        out: A non-negative local variance, and counts of how often each floor was used.
+        text: |
+          The numerator is never below zero from the joining rule, but it can be exactly zero where the running maximum flattens a crossed pair; it is floored at 0 anyway. The denominator is floored at {{randr.surfaces.localvol.DEN_MIN}} so a slice with a nearly zero density cannot blow the variance up. When asked, the function counts how often each floor binds, so a surface that leans on them is seen.
+        math: |
+          \sigma^2_{LV} = \frac{\max(w_T,\, 0)}{\max(D,\, D_{\min})}
+        code:
+          - fn: randr.surfaces.localvol.local_var
+            from: if counts is not None
+            to: return np.maximum
+        checks: [local-vol-floors]
+
+checks:
+  - id: svi-smile-fit-rmse
+    title: Fit error of the SVI-JW smiles
+    kind: diagnostic
+    tests: The root-mean-square gap between model and quoted vol, per expiry and over all quotes, in basis points of vol.
+    math: \sqrt{\frac{1}{N}\sum_i \left(\sigma^{\mathrm{SVI}}(k_i) - \sigma_i\right)^2}
+    tolerance: None; the value is stored with the day (rmse_bp) and nothing is rejected on it.
+    on_fail: Nothing raises or is dropped. A poor fit shows up as a large stored error.
+    code:
+      fn: randr.surfaces.svi.fit_svi_jw
+      from: r = res(x)
+      to: out["rmse_bp"]
+  - id: svi-smile-durrleman
+    title: Butterfly check on the fitted smile
+    kind: flag
+    tests: Durrleman's $g$ of each fitted slice on 101 points inside its quoted strikes; the smallest value over all slices is kept.
+    math: g_{\min} = \min_{j}\ \min_{k \in [k_0, k_1]} g_j(k) \ \ge\ 0
+    tolerance: g_min must be at least 0 for the day's flag g_ok to be true.
+    on_fail: The day is flagged (g_ok false) in the stored checks. The smile is not changed here; the surface rebuild replaces a failing grid row by an eSSVI slice.
+    code:
+      fn: randr.surfaces.svi.fit_svi_jw
+      from: out["g_min"]
+      to: out["g_min"]
+      expect: ["101"]
+  - id: svi-smile-calendar-cross
+    title: Calendar check between adjacent fitted smiles
+    kind: flag
+    tests: At 101 points of the strikes both neighbouring expiries are quoted at, the later slice's total variance minus the earlier one's; a pair counts as crossing if the smallest gap is below the tolerance.
+    math: \min_k \left(w_{T_{j+1}}(k) - w_{T_j}(k)\right) \ \ge\ -10^{-8}
+    tolerance: A pair crosses when its smallest gap is below -1e-8 in total variance; calendar_ok means no pair crosses.
+    on_fail: The day is flagged (cal_ok false) and the number of crossings is kept. The join in expiry later lifts a crossed slice to the running maximum, so pricing is not affected by a crossing.
+    code:
+      fn: randr.surfaces.svi.fit_svi_jw
+      from: gaps = []
+      to: out["calendar_ok"]
+      expect: ["-1e-8"]
+  - id: svi-smile-wing-slope
+    title: Wing slope limit
+    kind: repair
+    tests: The slope of total variance in $k$ beyond the quoted strikes, against Lee's moment bound of 2 and against the secant slope of the outer part of the range.
+    math: -2 \le s_{\mathrm{put}} \le 0, \qquad 0 \le s_{\mathrm{call}} \le 2
+    tolerance: Slope clipped to [-2, 0] on the put side and [0, 2] on the call side, and to the outer-range secant slope when that is flatter.
+    on_fail: The slope is replaced by the limited one with no warning; the stored fit keeps the largest raw wing slope (wing_max) so the clipping can be seen.
+    code:
+      fn: randr.surfaces.svi.svi_slice
+      from: w = np.where(k < k0
+      to: return w
+      expect: ["-2, 0", "0, 2"]
+  - id: svi-smile-quote-arb
+    title: Arbitrage in the vendor quotes
+    kind: flag
+    tests: Calendar, a quote's total variance above the next expiry's at the same $k$; butterfly, quoted call prices not convex in strike.
+    math: w_j(k) > w_{j+1}(k) \quad \text{or} \quad \Delta\!\left(\frac{\Delta c}{\Delta K}\right) < -10^{-12}
+    tolerance: Calendar is any strictly lower later variance (no tolerance); butterfly is any second difference below -1e-12.
+    on_fail: Two booleans, q_cal and q_conv, are stored with the day. The quotes are not altered.
+    code:
+      fn: randr.surfaces.svi.quote_arb
+      from: cal = conv = False
+      to: return cal, conv
+      expect: ["-1e-12"]
+  - id: svi-smile-essvi-bounds
+    title: eSSVI butterfly and calendar bounds
+    kind: diagnostic
+    tests: The two Gatheral-Jacquier bounds on $\theta\varphi$ and $\theta\varphi^2$, the calendar ordering of the eSSVI slices on a grid of $k$, and the smallest $g$.
+    math: \theta\varphi(1+|\rho|) \le 4, \qquad \theta\varphi^2(1+|\rho|) \le 4, \qquad W_{j+1}(k) - W_j(k) \ge -10^{-12}
+    tolerance: Bounds are compared with 4 by the reader; calendar ordering allows -1e-12.
+    on_fail: Nothing raises. The values but1, but2, calendar_ok and g_min are returned for the comparison.
+    code:
+      fn: randr.surfaces.essvi.fit_essvi
+      from: p["but1"]
+      to: p["g_min"]
+      expect: ["-1e-12"]
+  - id: vol-grid-static-arb
+    title: Static no-arbitrage on the grid
+    kind: gate
+    tests: Every row of $A c \le b$ on the grid's call prices; decreasing and convex in strike, above intrinsic, rising with expiry.
+    math: \max_r \left( (A c)_r - b_r \right) \le 10^{-10}
+    tolerance: The largest violation must be at most 1e-10 in call price on a forward of 1.
+    on_fail: The grid goes to the repair; it is flagged repaired in the stored checks.
+    code:
+      fn: randr.surfaces.grid.grid_ok
+      expect: ["tol=1e-10"]
+  - id: vol-grid-lp-repair
+    title: Repair of a failing grid
+    kind: repair
+    tests: The grid is moved by the smallest vega-weighted L1 change that satisfies all rows, then checked again with the gate above.
+    math: \min \sum_n \frac{|\Delta c_n|}{\mathcal{V}_n}, \quad A(c + \Delta c) \le b - \varepsilon
+    tolerance: Margin 1e-8 in call price; vega floored at 1e-6; at most 3 passes, stopping as soon as the gate passes.
+    on_fail: If the solver cannot meet the margin it is rerun without the margin. After three passes the grid is kept as it is and grid_ok is stored false. The largest vol change (repair_dv) is stored.
+    code:
+      fn: randr.market.volgrid.day_grid
+      from: bad = not grid_ok
+      to: W = W2
+      expect: ["range(3)"]
+  - id: vol-surface-durrleman-fallback
+    title: Durrleman check on each refitted slice
+    kind: repair
+    tests: The smallest $g$ of the SVI-JW refit of a grid row on 201 points of its k range.
+    math: \min_{k} g_j(k) \ge -10^{-8}
+    tolerance: g must stay above -1e-8 (G_TOL).
+    on_fail: The slice is replaced by an eSSVI fit of its grid row, which meets the butterfly bounds by construction. The count is kept as n_fallback.
+    code:
+      fn: randr.surfaces.surface.Surface.from_grid
+      from: gmin = float
+      to: es[j] = fit_essvi_slice
+      expect: ["G_TOL", "201"]
+  - id: vol-surface-calendar-lift
+    title: Calendar lift of crossed slices
+    kind: repair
+    tests: Slices after the first, against the running maximum of the earlier slices at the same $k$.
+    math: W_j(k) \leftarrow \max_{i \le j} W_i(k)
+    tolerance: Exact; any slice below an earlier one is lifted to it. The count of crossed pairs on the refit is n_cross (gap below -1e-8).
+    on_fail: The lifted value is used and no error is raised, so the T-derivative of w is never negative, though it can be zero.
+    code:
+      fn: randr.surfaces.svi.join_T
+      from: Wk = np.maximum.accumulate
+      to: Wk = np.maximum.accumulate
+  - id: local-vol-floors
+    title: Floors on the Dupire quotient
+    kind: repair
+    tests: The numerator $w_T$ against 0 and the denominator against its floor; each time one binds it is counted.
+    math: w_T \ge 0, \qquad D \ge D_{\min}
+    tolerance: Numerator floor 0; denominator floor 1e-6 (DEN_MIN).
+    on_fail: The floored value is used. If a counts dictionary is passed, num_floor and den_floor are incremented by the number of points affected.
+    code:
+      fn: randr.surfaces.localvol.local_var
+      from: if counts is not None
+      to: return np.maximum
+      expect: ["DEN_MIN"]

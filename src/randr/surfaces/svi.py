@@ -90,16 +90,25 @@ def _w_in(fit, j, k):
     return svi_raw(k, *fit["raw"][j])
 
 
+EDGE_FRAC = 0.25     # the outer share of the quoted k-range whose secant slope limits the extrapolation slope
+
+
 def svi_slice(fit, j, k):
-    """Slice j read with controlled extrapolation in k: SVI inside the quoted strikes; outside, straight on in total
-    variance from the last quoted strike with that strike's slope, capped to [-2, 0] on the put side and [0, 2] on the call side (Lee)."""
+    """Slice j read with controlled extrapolation in k: SVI inside the quoted strikes; outside, straight on in total variance from the
+    last quoted strike, with the slope at that strike limited two ways: to Lee's [-2, 0] on the put side and [0, 2] on the call side, and to
+    the secant slope over the outer EDGE_FRAC of the quoted range when that is flatter. The local slope of an SVI that chases one stray
+    last quote can be many times its neighbourhood's (SX5E, 12 Nov 2025: the 2Y wing read 24% against 14.6% the days either side, and
+    the history of that jump made scenario surfaces no pricer could use); the secant does not follow a single quote."""
     k0, k1 = fit["kq"][j]
     k = np.asarray(k, float)
     h = 1e-5
     sl = lambda kx: (_w_in(fit, j, kx + h) - _w_in(fit, j, kx - h)) / (2 * h)
+    d = EDGE_FRAC * (k1 - k0)
+    sec_lo = (_w_in(fit, j, k0 + d) - _w_in(fit, j, k0)) / d
+    sec_hi = (_w_in(fit, j, k1) - _w_in(fit, j, k1 - d)) / d
     w = _w_in(fit, j, np.clip(k, k0, k1))
-    w = np.where(k < k0, w + np.clip(sl(k0), -2, 0) * (k - k0), w)
-    w = np.where(k > k1, w + np.clip(sl(k1), 0, 2) * (k - k1), w)
+    w = np.where(k < k0, w + np.clip(max(sl(k0), sec_lo), -2, 0) * (k - k0), w)
+    w = np.where(k > k1, w + np.clip(min(sl(k1), sec_hi), 0, 2) * (k - k1), w)
     return w
 
 

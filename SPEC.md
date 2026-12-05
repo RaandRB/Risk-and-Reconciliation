@@ -72,7 +72,7 @@ What the view shows: an exact, additive explanation of the change from NAV_{t-1}
 | Price | clean weight_{t-1} × local price return × X_t / X_{t-1} (price at the new FX rate, so no FX/price cross term is left over) |
 | FX | full weight_{t-1} × FX return (the whole local value, clean + accrued + receivable, revalues with FX) |
 | Carry | interest earned = Δ(accrued + receivable) + settled amount, in local ccy, at X_t. For derivatives: accrual on swap legs; theta is *not* here (it is a price effect, split out in level 2) |
-| Coupon / dividend settlement | − settled amount: the cash leaving the position. Nets to zero with the matching inflow into the cash account |
+| Coupon / dividend settlement | − settled amount: the cash leaving the position. Nets to zero with the matching inflow into the cash account (decided E1: native-currency cash accounts and daily `index_eod.dividend_points` cash) |
 | Other | MV_t − (MV_{t-1} + modelled change) when volume is unchanged: the unexplained part |
 | Cash flow (not performance) | the same gap when volume changed, plus entries/exits; kept out of contribution |
 
@@ -82,16 +82,16 @@ What the view shows: an exact, additive explanation of the change from NAV_{t-1}
 
 **Level 2: risk-factor split of the price component (model-based).** Unlike CaseStudy (which only had prices), we have the pricers, so each instrument's price contribution is split further by revaluation:
 
-- [ ] Factors: equity spot, rates (per curve, or level/slope), vol surface, credit spread, time (theta / roll-down), correlation (basket), vol-of-vol (vol swap)
-- [ ] Method: Shapley over the factor groups (order-independent, 2^N revals per instrument), sequential waterfall (cheap, order-dependent), or greek-based Taylor as a cross-check
-- [ ] Unexplained = price contribution − Σ factor contributions; tolerance in bp of NAV
-- [ ] Is the FX split also Shapley (cross term shared), or the CaseStudy convention (price at new FX, exact and simpler)? Proposal: keep CaseStudy for FX, use Shapley only within the local price move
+- [x] Factors (decided E2): 6 local Shapley groups (Time/State, Spot, Rates, Vol, Z-Spread, Div) + FX for composite Basket; correlation (fixed at 2025-12-01 per P4) and monthly Bergomi refits are not factor groups (refits go to unexplained with a first-business-day flag); sticky-tenor roll-down in Time/Carry (decided E3)
+- [x] Method (decided E2, E4): full-revaluation Shapley over each instrument's active factor groups across the full ~250-day window, with full SLV recalibration on every subset
+- [x] Unexplained = price contribution − Σ factor contributions; per-instrument tolerances < 0.05 bp NAV deterministic and < 10 bp NAV MC, with discrete-event tags (decided E5)
+- [x] FX split (decided E2): CaseStudy convention in Level 1 (price at new FX), with FX entering Level 2 Shapley only for composite Basket
 
 **Diagnostics (CaseStudy-style)**
 
 - [ ] Hygiene checks per day: stale prices, sign flips, large price moves (> threshold), barrier hit, coverage of entries/exits
-- [ ] Contribution by instrument, by type, by currency; linked (compounded) contribution over the window
-- [ ] Reconciliation period: daily, linked into MTD / full window?
+- [x] Contribution by instrument, by type, by currency; Carino geometric linking for % returns alongside exact cumulative SEK P&L over MTD and full window (decided E6)
+- [x] Reconciliation period (decided E4, E6): daily over the ~250-day window, linked into MTD and full window
 - [ ] Charts: waterfall (level 1 components → level 2 factors), contribution table, reconciliation table
 
 ## §A3. Risk
@@ -105,10 +105,11 @@ What the view shows: VaR/ES, sensitivities, and the risk contribution of each in
 - [x] Contributions: Euler from ES97.5, each instrument's weighted mean P&L over the tail scenarios (decided R3)
 - [x] Sensitivity set (decided R8): DV01 (parallel and key-rate buckets), delta, gamma, vega buckets, FX delta, basket correlation sensitivity; no vanna or volga
 - [x] Vega buckets (decided R11): one per grid tenor and moneyness band, by expiry and by strike
-- [ ] Bump sizes and method: absolute or relative bumps, central differences, smile behaviour (sticky strike or sticky moneyness)
+- [x] Bump sizes and method: central differences with common random numbers; par 1 bp (DV01 at 0.01 bp), spot, FX and dividends 1%, vol score 0.1, node vega 0.5 vol point, basket correlation ±0.01; vol bumps move PCA scores, so the smile is sticky moneyness
 - [ ] Stress scenarios on top of the historical ones (e.g. 2008, 2020 Covid, 2022 rates)?
-- [x] Backtesting (decided R4, 2026-12-01): the full engine on the 232 window days with a full lookback, and a cheap proxy (frozen leverage or closed-form BS barrier, book held constant) on every historical day with a full lookback, proxy minus full engine reported on the overlap; Kupiec at 99% and 97.5% with Christoffersen, an ES test (Acerbi-Szekely), the expected exception rate computed for R1's stress blend; a per-factor FHS backtest beside it; exceedance plot
-- [ ] Charts: P&L distribution as a bar chart with VaR/ES markers, one per horizon (R9); contribution bars, sensitivity ladders
+- [x] Backtesting (decided R4, 2026-12-01): the full engine on the 232 window days with a full lookback, and a cheap proxy (frozen leverage or closed-form BS barrier, book held constant) on every historical day with at least 500 days of lookback (decided 2026-12-04; the live page uses 1,000), proxy minus full engine reported on the overlap (the full-engine run is deferred to V2.16); Kupiec at 99% and 97.5% with Christoffersen, an ES test (Acerbi-Szekely), the expected exception rate computed for R1's stress blend; a per-factor FHS backtest beside it
+- [ ] Backtest exceedance plot (V2.17)
+- [x] Charts: P&L distribution with VaR/ES markers, one per horizon (R9); contribution bars and sensitivity ladders on `reports/risk.html`
 
 ---
 
@@ -126,7 +127,7 @@ What the view shows: VaR/ES, sensitivities, and the risk contribution of each in
 
    Identity checked per row: market_value = clean_market_value + accrued_interest (+ receivable on payment dates).
 
-**V1 book (decided B1, 2026-12-01): rule-based terms from one inception date.** The framework must work whatever the book holds: positions and terms live in the instrument file, and adding, removing or resizing a line changes no model or page code. The book below exercises every model; it is not meant as a faithful portfolio. Every OTC trade starts 1 Dec 2025, one year before the window, with terms set by rule from that day's market; the term sheet and the reasoning are in [the research note](docs/notes/2026-12-01-book-pricers-risk.md#b1-the-v1-book).
+**V1 book (decided B1, 2026-12-01): rule-based terms from one inception date.** The framework must work whatever the book holds: positions and terms live in the instrument file, and adding, removing or resizing a line changes no model or page code. The book below exercises every model; it is not meant as a faithful portfolio. Every OTC trade starts 1 Dec 2025, one year before the window, with terms set by rule from that day's market; the term sheet and the reasoning are in [the research note](workbench/notes/2026-12-01-book-pricers-risk.md#b1-the-v1-book).
 
 | # | Type code | Instrument | Ccy | Model |
 | --- | --- | --- | --- | --- |
@@ -147,7 +148,7 @@ What the view shows: VaR/ES, sensitivities, and the risk contribution of each in
 - [x] Inception dates (decided B1): 1 Dec 2025 for every OTC trade, so accrued, realized variance and barrier history exist on day 1
 - [ ] Terms chosen so that calendar-driven events happen inside the window: an option expiry, a bond coupon payment, IRS resets/payments, ex-dividend dates. Market-driven events (barrier knock-in, variance spikes) are not forced (decided)
 - [x] Basket: composite in SEK, FX passed through, equal weights, strike 100% (decided B1)
-- [x] Cash accounts accrue at the OIS overnight rate (decided B1)
+- [x] Cash accounts accrue at the OIS overnight rate (decided B1, E1: CASH.SEK at SWESTR, CASH.EUR at ESTR, CASH.USD at SOFR; coupons, IRS payments, option settlements, trades and daily `index_eod.dividend_points * qty` settle in native currency)
 - [x] File format and storage for terms and snapshots; canonical column names and units (decided, see *Contract universe* below)
 - [x] Barrier terms (decided B1): down-and-in put, strike 100%, barrier at spot minus about 2.5 one-year standard deviations rounded to 5% (75%, 1,706), daily close monitoring, no rebate, €2m notional
 - [x] Volatility swap terms (decided B1): same 2Y maturity as the variance swap; long vol swap, short variance swap
@@ -319,10 +320,10 @@ On the current data, every injected fat-finger print is caught. About 98% of the
 
 ### Code architecture (decided A1–A6, 2026-12-01)
 
-- [x] Layout (A1): one package per object: `conventions/`, `curves/`, `forwards/`, `surfaces/`, `market/`; later `pricing/`, `scenarios/`, `risk/`, `explain/`
-- [x] Flow (A2): pure fit functions (`fit_ois(quotes) → Curve`, `fit_svi_jw(quotes, fwd) → Surface`, `surface.grid() → W`); a `Market` for a date is built from a snapshot by calling them; a daily batch writes fitted parameters and the vol grid history to `data/derived/`. Curves and forwards are rebuilt per scenario by the same functions; the vol history is read from storage
+- [x] Layout (A1), as built: one package per object under `src/randr/`, imports one way down: `conventions` → `marketdata`/`canonical` → `curves` → `forwards`/`surfaces` → `market`/`book` → `pricing` → `scenarios` → `risk` → `dashboard` (pinned by `tests/test_imports.py`); `explain/` comes in Stage 3. Scripts (`build_derived`, `build_params`, `build_risk`, `build_backtest`, `run_risk`, the page builders) only read data, call `src/randr` and write
+- [x] Flow (A2): pure fit functions (`fit_ois`, `fit_proj`, `fit_svi_jw`, `Surface.from_grid`); `build_market(load_snapshot(t))` makes the `Market`, and a scenario or a sensitivity bump is the same call on a shocked `Snapshot` (`scenarios.shock`), so there is one path from quotes to a price. The daily batch writes fitted parameters and the vol grid history to `data/derived/`; the vol history is read from storage. Tests: `tests/test_market.py`, `tests/test_scenarios.py`
 - [x] Snapshot versions (A3): `load_snapshot(t, as_of=None)`, final data by default, point-in-time with `as_of`
-- [x] Storage (A4): one parquet table per object with a date column in `data/derived/` (`ois`, `svi_jw`, `vol_grid`, `vol_scores`, …)
+- [x] Storage (A4): one parquet table per object under `data/derived/`, read and written only through `canonical/derived.py`: the daily batch (`ois`, `proj`, `svi_jw`, `vol_grid`, `bergomi`, 1,291 days) and the risk tables (`pnl`, `base`, `sens`, `backtest`, `backtest_factor`, `backtest_smoke`). Each table stores a key over the code of the packages it depends on (`DEPS`) plus its inputs (`INPUTS`: `uv.lock`, stored market tables, and for the risk tables the config and book files); `read` refuses a mismatch, and `tests/test_derived.py` checks `DEPS` against the import graph. `vol_scores` is not stored (recomputed by `vol_pca`)
 - [x] Conventions (A5): real market conventions in a conventions module; the generator is updated to price quotes with it, and the data regenerated
 - [x] Explainer constants (A6): example settings (the put's strike and notional, α, τ, quote noise) stay in the page text
 
@@ -338,15 +339,15 @@ On the current data, every injected fat-finger print is caught. About 98% of the
 - [x] Equity forward (decided C7): discrete dividends from implied dividend points per calendar year with a monthly profile; futures as a check
 - [x] Dividend shock (decided C8): own factor, relative change of the implied points per year, drawn on the same day as spot
 - [x] Conventions table (decided A7, 2026-12-01): OIS ACT/360 annual both legs, T+2, payment lag; EURIBOR 6M fixed 30/360 annual, float ACT/360 semi-annual; STIBOR 3M fixed 30/360 annual, float ACT/360 quarterly; bonds ACT/ACT ICMA; schedules backward from maturity with a short front stub; modified following
-- [ ] Library: QuantLib vs. own implementation
+- [x] Library: own implementation (no QuantLib), in `conventions/` and `curves/`. Tests: `tests/test_conventions.py`, `tests/test_curves.py` (par quotes reprice below 0.01 bp; zeros match the generator's truth within 0.1 bp from 3M and 0.5 bp at 1W and 1M, see V2.13; par DV01 from the Newton Jacobian equals bump-and-refit to 1e-6)
 
 ## §B4. Vol surfaces
 
-- [x] Parametrization (decided S1): SVI-JW per expiry (v, ψ, p, c, ṽ), each fitted freely, least squares in vol, warm-started from the previous day; no penalty or constraint beyond the region where JW maps to raw SVI. eSSVI is fitted alongside on the page as a comparison only. (An arbitrage-free B-spline correction on top of SVI-JW, one LP per day, was built and removed on 2026-11-30: it cut the fit error to the quote noise but added a second solver; the grid repair keeps the grids arbitrage-free.)
+- [x] Parametrization (decided S1, as built in `surfaces/svi.py` and `surface.py`): SVI-JW per expiry (v, ψ, p, c, ṽ), each fitted freely, least squares in vol, warm-started from the previous day; no penalty or constraint beyond the region where JW maps to raw SVI. eSSVI is fitted alongside on the page as a comparison only. (An arbitrage-free B-spline correction on top of SVI-JW, one LP per day, was built and removed on 2026-11-30: it cut the fit error to the quote noise but added a second solver; the grid repair keeps the grids arbitrage-free.)
 - [x] Arbitrage: inside the quotes, Durrleman g(k) and slice crossing are measured on dense strikes and logged per day, not enforced (SVI-JW fails one of them on about a quarter of days, mostly crossings where the quotes themselves cross); outside, controlled reading makes wings and calendar safe; every daily grid and every scenario grid (5×25) is checked on call prices and repaired when it fails, so history and scenarios are arbitrage-free on the grid; both the daily checks and the scenario counts are logged (decided S4, 2026-12-01)
 - [x] Fit inputs (decided S3): vendor grid, vega weights, 1W down-weighted; listed option settles are an out-of-sample check
-- [x] Interpolation and extrapolation: in strike, SVI between the outer quotes, then linear in w with the edge slope capped to [−2, 0] / [0, 2] (Lee); in time, each slice lifted to the running max of earlier slices at the same k, then w linear in T; before the first expiry w ∝ T; past the last, the last forward variance continues (floored at 0)
-- [x] Local vol extraction (decided P1, 2026-12-01): SVI-JW refitted on today's grid and on each repaired scenario grid, Dupire (Gatheral's total-variance form) on the slices; the join in T (∂w/∂T jumps at each tenor) and the handling of a refit that fails a check are set in the brief. Revision check: V2.10
+- [x] Interpolation and extrapolation: in strike, SVI between the outer quotes, then linear in w with the edge slope capped to [−2, 0] / [0, 2] (Lee) and also to the secant over the outer 25% of the quoted range when that is flatter (`EDGE_FRAC`; added after one rising last quote on 12 Nov 2025 gave local vols in the hundreds; the price is a worse refit, median stored refit error 26 vol bp, tolerance `REFIT_TOL` 45 bp); in time, each slice lifted to the running max of earlier slices at the same k, then w linear in T; before the first expiry w ∝ T; past the last, the last forward variance continues (floored at 0)
+- [x] Local vol extraction (decided P1, 2026-12-01): SVI-JW refitted on today's grid and on each repaired scenario grid, Dupire (Gatheral's total-variance form) on the slices; the join in T (∂w/∂T jumps at each tenor) is set in the brief; a slice whose refit fails Durrleman's check is replaced by an eSSVI fit of that row (decided P5, 2026-12-02). Revision check: V2.10
 - [x] Scenario dynamics (decided S2, S5): sticky moneyness. Each day's SVI-JW fit is read onto a grid of `ln w` at 5 tenors (1M, 3M, 6M, 1Y, 2Y) × 25 nodes: 17 core nodes in standardised moneyness `x = ln(K/F) / (0.2 √T)`, `x = -2 … 2` (step 0.25, so the call side where the smile turns up is included), so `k = 0.2 √T x` differs by tenor; plus 4 wing nodes each side, evenly spaced in `k` out to 60% and 140% of forward or to `x = ∓2.5`, whichever is wider (added 2026-11-30: the core alone spans only 89–112% at 1M, so quoted wing strikes took the shock of the outermost node). Factors: the first PCA scores of daily `Δ ln w` that together explain 95% of variance over the lookback, at most 8 (eigenvectors from the lookback; changed 2026-11-30 from "at least 1% each, at most 4", which left about a fifth of the variance in the residual); the residual is not shocked and is charged as an add-on. Scenario grid `W0 · exp(E f)`, no SVI refit in the shock itself. Grids failing the call-price checks (monotone, convex, slope in [−1, 0], above intrinsic at every node, calendar at fixed k) are repaired by the smallest vega-weighted L1 change in call prices (one LP per failing grid), daily history grids before the PCA and scenario grids before pricing (decided M1, 2026-12-01; on 2026-11-30 the repair had been deferred, reinstated because the barrier's SLV needs a clean grid in every scenario). For the barrier's local vol each repaired scenario grid is then refitted with SVI-JW (decided P1).
 - [x] Maturities (decided S6): book maturities stay within the 2Y grid
 
@@ -362,20 +363,20 @@ Each model has an instrument that actually needs it (decided):
 | Bergomi (2-factor) | Volatility swap | Fair strike = √(variance strike) − convexity adjustment, which is driven by vol-of-vol; the vanillas don't pin this down |
 | Multivariate (correlated) | Basket option | Depends on correlation (see §B6) |
 
-- [ ] Black-Scholes: closed form for vanillas, used for greeks and as the baseline
-- [x] SLV calibration (decided P2, 2026-12-01): Guyon and Henry-Labordère particle method, daily steps, binned E[V | S], common random numbers across scenarios and bumps; ρ and ξ from the history estimates of decided P3 (mapping from Bergomi stated in the build), mixing fraction η fixed by hand with the pure local-vol price (η = 0) beside it; paths set so the barrier's scenario-P&L standard error is below 2% of its ES contribution; budget about 15 minutes a day on 12 cores. Walkthrough: [SLV particle method](docs/notes/2026-12-01-slv-particle-method.md)
+- [x] Black-Scholes: closed form for vanillas (`pricing/black.py`), used for greeks and as the baseline. Test: `tests/test_pricing.py` (hand value, put-call parity 1e-10)
+- [x] SLV calibration (decided P2, 2026-12-01): Guyon and Henry-Labordère particle method, daily steps, binned E[V | S], common random numbers across scenarios and bumps; ρ and ξ from the history estimates of decided P3 (mapping from Bergomi stated in the build), mixing fraction η fixed by hand with the pure local-vol price (η = 0) beside it; paths set so the barrier's scenario-P&L standard error is below 2% of its ES contribution; budget about 15 minutes a day on 12 cores. Walkthrough: [SLV particle method](workbench/notes/2026-12-01-slv-particle-method.md)
 - [x] SLV numerics (decided P2): Monte Carlo with daily steps, matching the daily-close monitoring
-- [ ] SLV validation: with flat vol and no vol-of-vol it must reproduce Reiner-Rubinstein (with BGK shift)
+- [x] SLV validation: on a flat surface with η = 0 the barrier is within 3 standard errors of Reiner-Rubinstein with BGK shift; the calibrated model reprices the grid's vanillas within 0.4 vol points (`tests/test_slv.py`). About 3.7 s per scenario (refit, calibrate, price); 32,768 paths keep the barrier's scenario-P&L standard error at 0.25% of its ES contribution
 - [x] Bergomi parameters (decided P3, 2026-12-01): k₁, k₂, θ, ρ₁₂ estimated once from the fitted surface's ATM forward-variance history before 1 Dec 2025; ν and ρ_sv re-estimated monthly on the 1,000-day lookback; checked against the generator's truth; ξ₀(t) from the variance swap strip. Possible revision: V2.11
-- [ ] Bergomi validation: variance swap strike priced with Bergomi must equal the replication value (ξ₀ consistency); vol swap convexity → 0 as vol-of-vol → 0
+- [x] Bergomi validation: ν → 0 gives √(variance strike) exactly; the estimator recovers the generator's constants on 3,000 simulated days (`tests/test_bergomi.py`). On the fitted surfaces ρ₁₂ comes out at its bound (flag for V2.11)
 - [ ] Alternative Bergomi instrument: forward-start ATM option (forward smile) instead of, or in addition to, the vol swap?
 - [x] Recalibration under scenarios (decided M1, M2, 2026-12-01): SLV local vol and leverage function recalibrated on each (repaired) scenario grid. Bergomi vol-of-vol held fixed (re-estimated monthly from history, decided P3; not shocked), ξ₀ from the shocked grid
 - Vol-of-vol as its own risk factor: V2.8
-- [ ] Model reserve on the dashboard: barrier (SLV − closed form BS), vol swap (Bergomi vs. √variance strike)
+- [ ] Model reserve on the dashboard (Stage 3; the closed-form benchmark is kept as a column of the book values): barrier (SLV − closed form BS), vol swap (Bergomi vs. √variance strike)
 
 ## §B6. Multivariate / correlation model
 
-- [ ] Purpose: basket option pricing
+- [x] Purpose: basket option pricing (`pricing/basket.py`: Sobol and antithetic MC with the geometric basket as control variate; a one-asset basket equals Black-Scholes within 3 standard errors, `tests/test_pricing.py`)
 - [x] Choice (V1): correlated GBM with each asset's vol at one strike and a constant correlation matrix; the board question on basket correlation was dropped on 2026-12-01 in favour of this. Richer basket models: V2.5
 - [x] Correlation (decided P4): 250-day EWMA of daily log returns, PSD by eigenvalue clipping, held fixed in scenarios
 
@@ -396,17 +397,18 @@ Per instrument class (v1 production choice first, alternatives in brackets):
 | Cash account | Nominal × FX (+ overnight accrual if chosen) | Closed form | FX spot, overnight rate | SEK |
 | FX (conversion) | Spot conversion to SEK | Closed form | EURSEK, USDSEK spot (EURUSD as a consistency check) | SEK |
 
-- [ ] Confirm production vs. benchmark model per row
-- [ ] MC settings (basket, barrier, vol swap): paths, seed, common random numbers across scenarios (needed for stable P&L and greeks)
+- [x] Production vs. benchmark model per row, as built: the production model is the first named in each row; the benchmark is kept as a column of the book values (`bench_*`) where one exists. Modules in `pricing/` (`closed.py`, `black.py`, `varswap.py`, `basket.py`, `slv.py`, `bergomi.py`, `book.py`); positions and scripted trades in `book/`. NAV on 1 Dec 2025 is 100 MSEK on the benchmark values and 99,998,859 with the models (`tests/test_pricing.py`)
+- [x] Coupons, swap payments and redemptions are not booked to cash by the pricers; `risk.backtest.period_cash` adds them to the realised P&L, and Stage 3's NAV must do the same
+- [x] MC settings: fixed seed and common random numbers across scenarios and bumps; barrier 32,768 paths, 504 daily steps, 60 bins
 - [ ] Barrier greeks near the barrier: smoothing / larger bumps / pathwise with Brownian bridge
-- [ ] Greeks: analytic (BS), bump-and-reval, or pathwise / AAD for MC
+- [x] Greeks: bump-and-revalue with central differences and common random numbers (`risk/sensitivities.py`); the BS analytic delta is the test reference
 - [ ] Vanilla options: European only in v1?
 - [ ] Variance swap: cap? Treatment of the strike gaps / wing extrapolation in the replication
 
 ## §B8. Scenarios
 
-- [ ] Risk factors: equity spots, FX spots, curve pillars (per curve, per tenor), vol surface factors (ATM per expiry / SVI params / PCA), Z-spreads, (correlation?)
-- [ ] Shock type per factor: relative (log returns) for spots, FX and vols; absolute (bp) for rates and spreads
+- [x] Risk factors, as built (`scenarios/factors.py`): equity spots, EURSEK and USDSEK, par quotes per curve and tenor, dividend points per year, bond Z-spreads, vol-grid PCA scores per index; correlation is fixed (P4); a factor with no history moves 0
+- [x] Shock type per factor: log returns for spots and FX, absolute changes for par rates and Z-spreads, relative for dividend points, PCA scores for vol; FHS rescaling to today's vol, the floor applied to every factor (`scenarios/fhs.py`)
 - [x] Window (decided R1): 1,000 filtered days plus the 250-day stress window, every factor
 - [x] Holidays (decided R6): one union business-day grid; a closed market carries its move to its next open day
 - [x] FX (decided R5): EURSEK and USDSEK shocked by log returns, EURUSD derived; the NAV converts at the ECB reference (decided R10; the check against the snapshot is V2.12)
@@ -414,45 +416,45 @@ Per instrument class (v1 production choice first, alternatives in brackets):
 - [x] One lookback for all factors (decided R1, 2026-12-01): every factor filtered with floored EWMA over the same 1000 days, with the same stress window and 75/25 blend
 - [x] Vol add-on: residual (97.5% quantile of first-order P&L on the PCA residual), added to ES97.5 (decided R3)
 - Vol add-ons for fit error and a short-option minimum (decided R2): V2.6
-- [ ] Shocks applied to today's market (historical simulation), not historical levels
+- [x] Shocks applied to today's market (`scenarios/shock.py`: `Scenarios(snap, horizon)`, horizons 1 and 5, 1,246 scenarios, weights sum to 1, stress share 0.25; `tests/test_scenarios.py`, `tests/test_factors.py`)
 
 ## §B9. Revaluation engine
 
-- [ ] Full revaluation for all instruments × about 1,250 scenarios (decided R1; + base + bumps for greeks)
+- [x] Full revaluation of 13 positions × 1,246 scenarios (decided R1) in `risk/reval.py`, 12 workers, about 1.1 to 1.6 s a scenario (25 to 35 min a horizon); the zero-shock row is zero and the same scenario twice gives the same P&L (`tests/test_reval.py`, slow)
 - [x] Rebuild curves and surfaces from shocked inputs in every scenario (decided R7)
-- [ ] Performance budget: ~10 positions × about 1,250 scenarios; the bottlenecks are the MC basket and about 1,250 SLV calibrations a day for the barrier (decided M1) → vectorize / reduce paths / cache. Dupire local vol from an SVI-JW refit of each repaired grid (decided P1) is not built yet
-- [ ] Output format: P&L matrix [scenario × instrument] stored, so risk and attribution both read it
+- [x] Performance (decided M1, P1): the barrier is recalibrated on every repaired scenario grid (SVI-JW refit and Dupire in `surfaces/localvol.py`, 3.7 s each); the runs take the minutes above. Plain historical simulation by full revaluation is V2.14
+- [x] Output: the P&L matrix [scenario × position] and the base values are the derived tables `pnl` and `base` (`reval.read(t, horizon)`), so risk and attribution both read it
 - [x] Instantaneous shocks, no 1-day roll; carry is in the explain (decided R7)
 
 ## §B10. Risk & P&L explain engine
 
-- [ ] Computation of VaR/ES and contributions from the P&L matrix (see §A3)
+- [x] VaR/ES and contributions from the P&L matrix: `risk/measures.py` (weighted ES and VaR), `risk/contrib.py` (Euler by position, type, currency; sums to ES to 1e-10), `risk/addon.py` (residual add-on), `risk/taylor.py` (second-order comparison column; overstates FHS ES97.5 by 25%, a rough bound), `risk/sensitivities.py` (stored as `sens`), `risk/backtest.py`. Tests: `tests/test_risk.py`, `tests/test_backtest.py`. Page numbers, 1 Dec 2025 book: 1-day ES97.5 858,389 SEK, VaR99 833,145, add-on 90,024; 5-day ES97.5 about 1.72 MSEK
 - [ ] Level 1 decomposition: reimplement the CaseStudy formulas (price / FX / carry / settlement / other / cash flow) to our snapshot schema, with derivatives and cash accounts added
-- [ ] Level 2: Shapley / waterfall implementation; number of factor groups N (cost 2^N revals per instrument)
-- [ ] Reconciliation table per day: sum_weight_prev, sum_contribution, sum_cash_flow, nav_return, residual, asserted in code
-- [ ] Euler risk contribution by type (as in CaseStudy), from ES97.5 (decided R3), with the full-reval FHS scenarios (R1) rather than a short history
+- [ ] Level 2: Shapley implementation over active factor groups (decided E2, E3, E4; 6 local groups + FX for Basket, sticky-tenor roll-down, full 250-day history with full SLV recalibration on every subset)
+- [ ] Reconciliation table per day: sum_weight_prev, sum_contribution, sum_cash_flow, nav_return, residual, asserted in code (decided E5: Level 1 < 1e-10; Level 2 < 0.05 bp deterministic, < 10 bp MC)
+- [x] Euler risk contribution by position, type and currency, from ES97.5 (decided R3), on the full-reval FHS scenarios (R1) (`risk/contrib.py`)
 
 ## §B11. Dashboard / output
 
 - Decided for market data: the monitor in §B2 is a static HTML page (Plotly, one self-contained file built by a script). The §A1–§A3 views should reuse its look, theme handling and build pattern
 
-- [ ] Tooling: static HTML (Plotly / Altair), Streamlit exported, Jupyter → HTML, Quarto
-- [x] One page per stage, with a shared style module from the market data monitor and the curves page (decided A8)
+- [x] Tooling: self-contained static HTML built by scripts; the risk dashboard draws its charts as inline SVG from Python, the other pages use Plotly
+- [x] One page per stage, in RandR's look (decided A8, `docs/style.md`, `dashboard/style.py`, `dashboard/css/`): Stage 2's is `reports/risk.html` (verdict, stats row, position grid, P&L distribution at 1 and 5 days, contributions, sensitivities, backtest) with the method on `reports/risk_writeup.html`, each panel linking to its section. Figures are cached (`build_risk.py`, `build_curves_surfaces.py`) and keyed on the model code, so text edits reuse the cache. Tests: `tests/test_style.py`, `tests/test_cache_key.py`
 - [ ] Refresh: a single script regenerates everything from a market data snapshot
 
 ## §B12. Validation & testing
 
-- [ ] Pricer unit tests against QuantLib / textbook values (BS, bond, swap par = 0 at inception)
-- [ ] Curve repricing test: bootstrap instruments reprice to < 0.01 bp
-- [ ] MC convergence / standard error report for the basket
-- [ ] Greek check: analytic vs. bump
-- [ ] P&L explain residual within tolerance
-- [ ] VaR/ES backtest as decided R4 (full engine on the window, proxy on the whole history, proxy error reported)
+- [x] Pricer unit tests against textbook and hand values (BS, bond at its Z-spread, IRS at par = 0, variance swap replication, RR+BGK): `tests/test_pricing.py`
+- [x] Curve repricing test: every par quote reprices below 0.01 bp (about 1e-10 measured): `tests/test_curves.py`
+- [x] MC standard error: basket against Black-Scholes within 3 standard errors; the barrier's scenario-P&L standard error below 2% of its ES contribution (`tests/test_pricing.py`, `tests/test_reval.py`)
+- [x] Greek check: bump delta of a put equals the Black-Scholes delta (1e-3); key-rate DV01s sum to the parallel DV01 (`tests/test_risk.py`)
+- [ ] P&L explain residual within tolerance (decided E5: Level 1 < 1e-10; Level 2 < 0.05 bp deterministic, < 10 bp MC)
+- [x] VaR/ES backtest (decided R4): code, tests and the per-factor FHS backtest (703 days, 112 factors) built. The proxy (closed-form barrier, book held constant) and the full engine come from one pass per day, measured at 19 to 23 minutes a day on 12 cores, so the full run (about 10.6 days) is V2.16; V1 shows a 15-day smoke run at VaR95 and VaR90 (0 exceptions each, Kupiec p 0.268 and 0.097). Tests: `tests/test_backtest.py`
 
 ## §B13. Tech stack & project structure
 
 - Decided: Python, numpy, pandas, scipy, plotly. No QuantLib: conventions, curves and pricers are written in-house
-- Open choices with background and options: [docs/decisions.md](docs/decisions.md)
+- Open choices with background and options: [workbench/decisions-legacy.md](workbench/decisions-legacy.md)
 - [x] Repo layout (decided A1): one package per object under `src/randr/`; see the README Layout
 - [ ] Config: YAML for book, conventions and scenario settings
 
